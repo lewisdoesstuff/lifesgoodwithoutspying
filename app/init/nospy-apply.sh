@@ -39,16 +39,6 @@ trap 'rm -f "$DOMAINS_TMP" "$KEYS_TMP" "$UNITS_TMP" "$EXECS_TMP" "$SERVICES_TMP"
 # running the EXIT trap, so turn it into a normal exit.
 trap 'exit 143' INT TERM
 
-# Remove only our mounts from /etc/hosts
-# webosbrew (and potentially other apps) may have mounts on this
-unmount_ours() {
-    n=0
-    while hosts_ours_active && [ "$n" -lt 5 ]; do
-        umount /etc/hosts 2>/dev/null || umount -l /etc/hosts 2>/dev/null || break
-        n=$((n + 1))
-    done
-}
-
 # Emit enabled domains, once each: a host can sit in more than one category.
 # During the initial sink build, domains.sdp is held back so the other
 # protections can take effect immediately.
@@ -73,7 +63,7 @@ collect_domains() {
 
 mount_generated_hosts() {
     count="$1"
-    if mount --bind "$HOSTS_GEN" /etc/hosts; then
+    if mount --bind "$HOSTS_GEN" "$HOSTS_TARGET"; then
         echo "[+] /etc/hosts sink applied ($count domains)"
     else
         echo "[-] failed to bind-mount /etc/hosts"
@@ -146,7 +136,8 @@ append_sdp_domains() {
 }
 
 hosts_generation_active() {
-    grep -qF "$NOSPY_MARKER generation $1" /etc/hosts 2>/dev/null
+    [ "$(hosts_mount_layout)" = ours ] &&
+        grep -qxF "$NOSPY_MARKER generation $1" "$HOSTS_TARGET" 2>/dev/null
 }
 
 # Add SDP to the already-mounted sink after LG has had time to consume
@@ -174,9 +165,7 @@ schedule_sdp_block() {
             pending_hosts_clear "$token"
             exit 0
         fi
-        if ! hosts_ours_active; then
-            echo "[-] our /etc/hosts sink disappeared during SDP grace period"
-        elif [ "$(append_sdp_domains)" -gt 0 ] 2>/dev/null; then
+        if [ "$(append_sdp_domains)" -gt 0 ] 2>/dev/null; then
             echo "[+] SDP domains blocked after ${CLOCK_SYNC_DELAY}s clock-sync grace period"
             refresh_jail_hosts
             if append_sdp_dns_artifact "$token"; then
@@ -207,7 +196,7 @@ refresh_jail_hosts() {
 
 # hosts blocking
 apply_hosts() {
-    if [ ! -f /etc/hosts ]; then
+    if [ ! -f "$HOSTS_TARGET" ]; then
         echo "[-] /etc/hosts not found; refusing to touch the domain sink"
         return 1
     fi
@@ -218,28 +207,22 @@ apply_hosts() {
 
     # Only a sink mounted now can hold another tool's lines: after a reboot the
     # file is last boot's, and those tools add their lines again.
-    was_ours=0
-    hosts_ours_active && was_ours=1
+    initial_hosts_layout="$(hosts_mount_layout)"
+    case "$initial_hosts_layout" in
+        covered|unknown) hosts_cleanup_blocked "$initial_hosts_layout"; return 1 ;;
+    esac
 
     # Invalidate an older delayed worker, then remove only our previous mount,
     # leaving whatever is underneath.
     pending_hosts_cancel
-    unmount_ours
+    hosts_unmount_owned || return 1
 
-    # Nothing of ours mounts on HOSTS_GEN. When another tool binds its own
-    # table over /etc/hosts on top of our sink, mount propagation lands that
-    # bind on HOSTS_GEN too (#73), so both paths show the other table: the
-    # rebuild below would copy it onto itself, or write into it. Leave both
-    # alone until that mount comes off.
-    covered="$(mount_top_root "$HOSTS_GEN")"
-    if [ -n "$covered" ]; then
-        echo "[-] /etc/hosts sink not rebuilt: another mount ($covered) covers /etc/hosts and $HOSTS_GEN; apply again once it is removed"
-        return 1
-    fi
-
-    # Lines another tool added to the sink since we mounted it (#78).
+    # Keep lines another tool added (#78), not ones already in the base.
     : > "$FOREIGN_TMP"
-    [ "$was_ours" -eq 1 ] && hosts_foreign_lines "$HOSTS_GEN" "$BLOCKDIR" > "$FOREIGN_TMP"
+    if [ "$initial_hosts_layout" = ours ]; then
+        hosts_foreign_lines "$HOSTS_GEN" "$BLOCKDIR" |
+            grep -vxF -f "$HOSTS_TARGET" > "$FOREIGN_TMP"
+    fi
     foreign="$(grep -c . "$FOREIGN_TMP" 2>/dev/null)"
     [ -n "$foreign" ] || foreign=0
 
@@ -259,7 +242,7 @@ apply_hosts() {
         return 0
     fi
 
-    cp /etc/hosts "$HOSTS_GEN" || return 1
+    cp "$HOSTS_TARGET" "$HOSTS_GEN" || return 1
     {
         echo ""
         echo "$NOSPY_MARKER generation $generation"
@@ -280,7 +263,7 @@ apply_hosts() {
     fi
     if ! write_dns_artifact "$DOMAINS_TMP" "$generation"; then
         echo "[-] failed to publish DNS artifact; removing incomplete hosts sink"
-        unmount_ours
+        hosts_unmount_owned || echo "[-] /etc/hosts cleanup incomplete after DNS artifact failure"
         rm -f "$DOMAINS_TMP" "$KEYS_TMP"
         return 1
     fi
