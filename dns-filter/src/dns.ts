@@ -123,7 +123,8 @@ export function readDnsName(message: Buffer, offset: number): DnsQuestion | null
       return null;
     }
 
-    const label = message.toString('ascii', cursor, cursor + length).toLowerCase();
+    // 'ascii' masks the high bit on read, turning malformed labels into valid ones.
+    const label = message.toString('binary', cursor, cursor + length).toLowerCase();
     if (!isSafeLabel(label)) {
       return null;
     }

@@ -1,9 +1,15 @@
 import { renameSync, unlinkSync, writeFileSync } from 'fs';
 import { Blocklist, loadBlocklist } from './blocklist';
 import { ParsedArgs, parseArgs, usage } from './config';
+import { runDnsProbe } from './probe';
 import { DnsFilterProxy } from './proxy';
 
 export function main(args: string[]): void {
+  if (args[0] === '--probe') {
+    runDnsProbe(args.slice(1));
+    return;
+  }
+
   let parsed: ParsedArgs;
   try {
     parsed = parseArgs(args);
@@ -47,7 +53,10 @@ export function main(args: string[]): void {
     error: (error: Error) => console.error('[dns-filter] ' + error.message),
   });
   let reloadSequence = 0;
-  publishStatus(config.statusFile, blocklist, false, 0, reloadSequence);
+  const publish = (ready: boolean, reloadOk: number, error?: string) =>
+    publishStatus(config.statusFile, blocklist, ready, reloadOk, reloadSequence,
+      ready ? formatEndpoint(config.listenAddress, proxy.getListenPort()) : '', error);
+  publish(false, 0);
 
   let stopping = false;
   const stop = () => {
@@ -55,13 +64,7 @@ export function main(args: string[]): void {
       return;
     }
     stopping = true;
-    publishStatus(
-      config.statusFile,
-      blocklist,
-      false,
-      1,
-      reloadSequence,
-    );
+    publish(false, 1);
     proxy.close(() => process.exit(0));
   };
 
@@ -72,7 +75,7 @@ export function main(args: string[]): void {
     try {
       const replacement = proxy.reloadBlocklist(config.blocklistPath);
       blocklist = replacement;
-      publishStatus(config.statusFile, replacement, true, 1, reloadSequence);
+      publish(true, 1);
       console.error(
         '[dns-filter] reloaded generation=' + replacement.metadata.generation +
           ' rules=' + replacement.size +
@@ -80,21 +83,14 @@ export function main(args: string[]): void {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      publishStatus(
-        config.statusFile,
-        blocklist,
-        true,
-        0,
-        reloadSequence,
-        message,
-      );
+      publish(true, 0, message);
       console.error('[dns-filter] blocklist reload failed: ' + message);
     }
   });
 
   proxy.start((error?: Error) => {
     if (error) {
-      publishStatus(config.statusFile, blocklist, false, 0, reloadSequence, error.message);
+      publish(false, 0, error.message);
       console.error('[dns-filter] failed to start: ' + error.message);
       proxy.close(() => {
         process.exitCode = 1;
@@ -102,7 +98,7 @@ export function main(args: string[]): void {
       return;
     }
 
-    publishStatus(config.statusFile, blocklist, true, 1, reloadSequence);
+    publish(true, 1);
     console.error(
       '[dns-filter] listening generation=' + blocklist.metadata.generation +
         ' rules=' + blocklist.size +
@@ -117,6 +113,7 @@ function publishStatus(  path: string | undefined,
   ready: boolean,
   reloadOk: number,
   sequence: number,
+  listener: string,
   error?: string,
 ): void {
   if (path === undefined || path === '') {
@@ -130,6 +127,7 @@ function publishStatus(  path: string | undefined,
     'ready=' + (ready ? 1 : 0),
     'reload_ok=' + reloadOk,
     'reload_sequence=' + sequence,
+    'listener=' + listener,
     'generation=' + metadata.generation,
     'rules=' + blocklist.size,
     'declared_rules=' + formatCount(metadata.declaredRuleCount),

@@ -25,6 +25,7 @@ DIR="$(dirname "$SELF")"
 
 APPLY="$DIR/nospy-apply.sh"
 REMOVE="$DIR/nospy-remove.sh"
+DNS_RESOLV_CONF="/etc/resolv.conf"
 
 # Count each enabled domain once, as a host can sit in more than one category.
 blocklist_count() {
@@ -63,6 +64,86 @@ dns_filter_runtime() {
 
 dns_filter_field() {
     dns_filter_status | sed -n "s/^$1=//p" | head -n 1
+}
+
+dns_path_samples() {
+    echo "== DNS path samples (UDP A) =="
+    if [ "$1" != on ]; then
+        echo "not sampled: DNS filter is configured off"
+        return
+    fi
+    case "$2" in
+        yes) ;;
+        no) echo "not sampled: iptables NAT is unsupported"; return ;;
+        *) echo "not sampled: iptables NAT support could not be confirmed"; return ;;
+    esac
+    if [ "$(dns_filter_runtime)" != yes ]; then
+        echo "not sampled: no verified running helper with an active handoff"
+        return
+    fi
+    if [ "$(dns_filter_field sample_acknowledged)" != yes ]; then
+        echo "not sampled: the running helper has no ready, successful acknowledgement"
+        return
+    fi
+
+    sample_listener="$(dns_filter_field sample_listener)"
+    sample_generation="$(dns_filter_field loaded_generation)"
+    sample_rules="$(dns_filter_field loaded_rules)"
+    case "$sample_generation" in
+        ''|unknown|*[!A-Za-z0-9._-]*) echo "not sampled: invalid acknowledged generation"; return ;;
+    esac
+    case "$sample_rules" in
+        ''|*[!0-9]*) echo "not sampled: invalid acknowledged rule count"; return ;;
+    esac
+
+    sample_bundle="$DIR/nospy-dns-filter.js"
+    if [ ! -f "$sample_bundle" ] || [ ! -r "$sample_bundle" ] || ! command -v node >/dev/null 2>&1; then
+        echo "not sampled: packaged DNS helper or Node runtime is unavailable"
+        return
+    fi
+    if [ ! -f "$DNS_BLOCKLIST" ] || [ ! -r "$DNS_BLOCKLIST" ]; then
+        echo "not sampled: generated domain artifact is unavailable"
+        return
+    fi
+    if [ ! -f "$DNS_RESOLV_CONF" ] || [ ! -r "$DNS_RESOLV_CONF" ]; then
+        echo "not sampled: effective /etc/resolv.conf is unavailable"
+        return
+    fi
+    bounded_for 4 node "$sample_bundle" --probe "$sample_listener" "$sample_generation" "$sample_rules" \
+        "$DNS_BLOCKLIST" "$DNS_RESOLV_CONF" || echo "DNS path sampling did not complete"
+}
+
+selftest_dns() {
+    echo "== DNS filter (ConnMan handoff) =="
+    selftest_nat="$(dns_filter_nat_check)"
+    case "$selftest_nat" in
+        no) echo "unsupported: this kernel has no iptables NAT (ip_tables module missing)" ;;
+        unknown) echo "NAT check failed this time (iptables busy or slow); not treated as unsupported" ;;
+    esac
+    if is_on dns.filter; then
+        selftest_dns_config=on
+        echo "configured=on"
+        dns_filter_load
+        echo "runtime: $(dns_filter_runtime)"
+        echo "handoff IPv6 mode: $(dns_filter_field handoff_ipv6_mode)"
+        echo "loaded generation: $(dns_filter_field loaded_generation)"
+        echo "loaded rules: $(dns_filter_field loaded_rules)"
+        if is_on dns.disable_ipv6; then
+            echo "IPv6 companion: disabled while DNS filter is enabled"
+        else
+            echo "IPv6 companion: preserved (IPv6 DNS may bypass the helper)"
+        fi
+    else
+        selftest_dns_config=off
+        echo "configured=off"
+        if is_on dns.disable_ipv6; then
+            echo "IPv6 companion: configured on but inactive until dns.filter is enabled"
+        else
+            echo "IPv6 companion: off"
+        fi
+    fi
+    echo
+    dns_path_samples "$selftest_dns_config" "$selftest_nat"
 }
 
 # One selftest line per service group, from proc_states output on stdin,
@@ -347,31 +428,7 @@ case "$1" in
         echo "configured entries: $(blocklist_count)"
         echo "  NOTE: this confirms the mount, not how every webOS service resolves names."
         echo
-        echo "== DNS filter (ConnMan handoff) =="
-        case "$(dns_filter_nat_check)" in
-            no) echo "unsupported: this kernel has no iptables NAT (ip_tables module missing)" ;;
-            unknown) echo "NAT check failed this time (iptables busy or slow); not treated as unsupported" ;;
-        esac
-        if is_on dns.filter; then
-            echo "configured=on"
-            dns_filter_load
-            echo "runtime: $(dns_filter_runtime)"
-            echo "handoff IPv6 mode: $(dns_filter_field handoff_ipv6_mode)"
-            echo "loaded generation: $(dns_filter_field loaded_generation)"
-            echo "loaded rules: $(dns_filter_field loaded_rules)"
-            if is_on dns.disable_ipv6; then
-                echo "IPv6 companion: disabled while DNS filter is enabled"
-            else
-                echo "IPv6 companion: preserved (IPv6 DNS may bypass the helper)"
-            fi
-        else
-            echo "configured=off"
-            if is_on dns.disable_ipv6; then
-                echo "IPv6 companion: configured on but inactive until dns.filter is enabled"
-            else
-                echo "IPv6 companion: off"
-            fi
-        fi
+        selftest_dns
         echo
         echo "== local resolution (getent; diagnostic only) =="
         for d in ad.lgsmartad.com alphonso.tv recommend.lgtvcommon.com; do

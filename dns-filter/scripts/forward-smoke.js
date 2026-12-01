@@ -13,10 +13,12 @@ const runtime = process.env.NOSPY_DNS_NODE || process.execPath;
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'nospy-forward-'));
 const artifact = path.join(directory, 'domains.txt');
 const statusFile = path.join(directory, 'status');
+const resolvConf = path.join(directory, 'resolv.conf');
 fs.writeFileSync(
   artifact,
   '# lifesgoodwithoutspying dns-filter generation smoke rules 1\nblocked.example.test\n',
 );
+fs.writeFileSync(resolvConf, '# No resolver paths in this fixture.\n');
 
 let child = null;
 let upstreamUdp = null;
@@ -40,6 +42,7 @@ function cleanup() {
   }
   try { fs.unlinkSync(artifact); } catch (_error) { /* best effort */ }
   try { fs.unlinkSync(statusFile); } catch (_error) { /* best effort */ }
+  try { fs.unlinkSync(resolvConf); } catch (_error) { /* best effort */ }
   try { fs.rmdirSync(directory); } catch (_error) { /* best effort */ }
 }
 
@@ -88,10 +91,18 @@ function makeQuery(id, name) {
   return Buffer.concat([header].concat(labels, [Buffer.from([0, 0, 1, 0, 1])]));
 }
 
-// The fake upstream echoes the question back as an empty NOERROR answer.
+// The fake upstream returns an IN A record for the queried name (192.0.2.1).
+const upstreamA = Buffer.from([
+  0xc0, 0x0c, // Compress the owner name to the question.
+  0, 1, 0, 1, // Type A, class IN.
+  0, 0, 0, 60, // TTL.
+  0, 4, 192, 0, 2, 1, // RDATA length and address.
+]);
+
 function makeAnswer(query) {
-  const answer = Buffer.from(query);
+  const answer = Buffer.concat([query, upstreamA]);
   answer.writeUInt16BE(0x8180, 2);
+  answer.writeUInt16BE(1, 6);
   return answer;
 }
 
@@ -173,6 +184,26 @@ function expectAnswer(response, id, rcode, description) {
   }
 }
 
+function runProbe(listener, generation) {
+  return new Promise((resolve, reject) => {
+    childProcess.execFile(runtime, [
+      bundle, '--probe', listener, generation, '1', artifact, resolvConf,
+    ], { timeout: 5000, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error('probe failed: ' + error.message + '\n' + stdout + stderr));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+function expectProbeOutput(output, expected) {
+  if (output.indexOf(expected) === -1) {
+    throw new Error('expected probe output to include "' + expected + '", got:\n' + output);
+  }
+}
+
 (async function run() {
   const upstreamPort = await startUpstream();
   const listenPort = await freePort();
@@ -215,6 +246,23 @@ function expectAnswer(response, id, rcode, description) {
   await sleep(50);
   if (upstreamQueryCount !== beforeMulti) {
     throw new Error('multi-question request reached upstream');
+  }
+
+  const listener = '127.0.0.1:' + listenPort;
+  expectProbeOutput(fs.readFileSync(statusFile, 'utf8'), '\nlistener=' + listener + '\n');
+  const beforeProbe = upstreamQueryCount;
+  const probeOutput = await runProbe(listener, 'smoke');
+  expectProbeOutput(probeOutput,
+    'Helper ' + listener + ' (UDP A over IPv4): allowed=usable A; listed=NXDOMAIN (consistent with denial)');
+  if (upstreamQueryCount !== beforeProbe + 1) {
+    throw new Error('only the allowed probe should reach upstream');
+  }
+
+  const driftOutput = await runProbe(listener, 'other');
+  expectProbeOutput(driftOutput, 'not sampled: acknowledged generation does not match the domain artifact');
+  await sleep(50);
+  if (upstreamQueryCount !== beforeProbe + 1) {
+    throw new Error('probe with a mismatched generation reached upstream');
   }
 
   console.log('forwarding smoke passed');
