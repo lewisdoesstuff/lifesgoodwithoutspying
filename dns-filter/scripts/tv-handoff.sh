@@ -1004,27 +1004,59 @@ disable_handoff() {
     log "handoff disabled"
 }
 
+# The helper replaces its status file atomically. Read all acknowledgement
+# fields in one open, so a reload cannot mix fields from different snapshots.
+status_acknowledgement() {
+    [ -f "$STATUS_FILE" ] || return 1
+    awk -v pid="$1" '
+        /^(pid|ready|reload_ok|listener|generation|rules|declared_rules)=/ {
+            equal = index($0, "=")
+            key = substr($0, 1, equal - 1)
+            value[key] = substr($0, equal + 1)
+            count[key]++
+        }
+        END {
+            acknowledged = (pid != "" && count["pid"] == 1 &&
+                            ("p" value["pid"]) == ("p" pid) &&
+                            count["ready"] == 1 && value["ready"] ~ /^1$/ &&
+                            count["reload_ok"] == 1 && value["reload_ok"] ~ /^1$/ &&
+                            count["listener"] == 1 && value["listener"] != "" &&
+                            count["generation"] == 1 && count["rules"] == 1)
+            print "loaded_generation=" value["generation"]
+            print "loaded_rules=" value["rules"]
+            print "loaded_declared_rules=" value["declared_rules"]
+            print "sample_listener=" value["listener"]
+            print "sample_acknowledged=" (acknowledged ? "yes" : "no")
+        }
+    ' "$STATUS_FILE"
+}
+
 status_handoff() {
     if [ -f "$STATE_FILE" ]; then
         load_state || die "invalid handoff state: $STATE_FILE"
-        if helper_running; then
+        handoff_pid="$(helper_pid 2>/dev/null)" || handoff_pid=""
+        if [ -n "$handoff_pid" ]; then
             echo "enabled=yes"
+            handoff_helper=running
         else
             echo "enabled=no"
+            handoff_helper=stopped
         fi
         echo "mode=redirect"
         echo "service=$SERVICE"
         echo "listener=$HELPER_ADDRESS:$HELPER_PORT"
         echo "upstream=$UPSTREAM:53"
         echo "interface=$INTERFACE"
-        echo "helper=$(helper_running && echo running || echo stopped)"
+        echo "helper=$handoff_helper"
         echo "connman_nameservers=$(grep '^Nameservers=' "$SETTINGS" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
         echo "connman_ipv6=$(grep '^IPv6.method=' "$SETTINGS" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
         echo "handoff_ipv6_mode=$IPV6_MODE"
         echo "resolv_conf=$(resolv_ours_active && echo ipv4-only || echo system)"
-        echo "loaded_generation=$(status_value generation 2>/dev/null || true)"
-        echo "loaded_rules=$(status_value rules 2>/dev/null || true)"
-        echo "loaded_declared_rules=$(status_value declared_rules 2>/dev/null || true)"
+        if handoff_ack="$(status_acknowledgement "$handoff_pid")"; then
+            printf '%s\n' "$handoff_ack"
+        else
+            printf '%s\n' loaded_generation= loaded_rules= loaded_declared_rules= sample_acknowledged=no
+        fi
     else
         echo "enabled=no"
         echo "helper=$(helper_running && echo running || echo stopped)"

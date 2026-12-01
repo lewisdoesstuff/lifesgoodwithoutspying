@@ -44,6 +44,7 @@ export default defineConfig({
     },
     rollupOptions: {
       external: [
+        'crypto',
         'dgram',
         'dns',
         'fs',

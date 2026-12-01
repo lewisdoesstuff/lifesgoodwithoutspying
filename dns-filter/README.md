@@ -26,7 +26,8 @@ The production bundle is written to `dist/nospy-dns-filter.js` as CommonJS.
 The bundle is lowered to ES5 so that it also runs on Node 0.12 (webOS 3.x), not
 just Node 8.12 (webOS 4-6); `src/buffer.ts` covers the Buffer APIs that Node
 0.12 lacks. `bun test` exercises the source; `bun run smoke` also exercises the
-generated bundle, its blocklist reload confirmation, and UDP/TCP forwarding.
+generated bundle, its blocklist reload confirmation, UDP/TCP forwarding, and
+the manual DNS probe against a loopback fixture.
 Set `NOSPY_DNS_NODE` to run the bundle under another Node binary, as CI does
 for 0.12.18 and 8.12.0.
 
@@ -166,6 +167,42 @@ handoff; disabling protection or the DNS filter rolls it back. The normal app
 build includes the bundle, but does not alter ConnMan until the DNS filter is
 explicitly enabled. If IPv6 is preserved, ConnMan may retain an IPv6 DHCP
 nameserver and IPv6 DNS can bypass the IPv4 helper.
+
+## Manual DNS checks in Self-test
+
+The app's **Self-test** reports the optional DNS filter's configuration and
+readiness separately from what a live sample sees. The DNS sample runs only
+when you request Self-test, not during startup, Enable/Update, or status
+polling. It does not change settings, firewall rules, blocklists, or resolver
+configuration, and its results do not decide whether protection can be enabled.
+
+The sample is skipped if the filter is off, IPv4 DNS redirection (NAT) is
+unsupported or unverified, or the helper is not ready with an acknowledged
+generation. It also skips if the domain list is unreadable, invalid, or does
+not match the acknowledged generation and rule count. It needs both an
+allowed control (`example.com`, only if the policy does not block it) and an
+exact listed name (the first one in that generation). If the two names cannot
+both be selected safely, no queries are sent. A skip is an observation, not a
+Self-test failure.
+
+The test sends one UDP A query for each name directly to the helper's listener
+and to each of up to three distinct literal nameservers from the effective
+`resolv.conf`. The paths are sampled concurrently, with at most one second per
+path and no retries. The report distinguishes UDP A over IPv4 from UDP A over
+IPv6, and notes if `resolv.conf` is unreadable, has no usable literal
+nameservers, or contains extra paths that were not sampled.
+
+A matching response needs a usable A address to show the allowed lookup
+worked; `NOERROR` without a usable address is not enough. A matching NXDOMAIN
+for the listed name is consistent with denial, but does not show that LGWS
+caused it. A working direct helper does not establish that configured resolver
+traffic reaches it. If the helper returns NXDOMAIN and a configured path
+returns a usable A address for the same listed name, that path did not enforce
+the denial for this sample. Timeouts alone do not identify their cause.
+
+These are samples from Self-test's own sockets, not tests of TCP, AAAA,
+system name resolution (NSS), daemon or jail traffic, or custom or encrypted
+DNS. They do not establish protection on every path.
 
 ## Deliberate limitations
 
