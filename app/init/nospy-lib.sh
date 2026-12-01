@@ -4,6 +4,7 @@
 CONF="/var/lib/webosbrew/lifesgoodwithoutspying.conf"
 CONF_APPLIED="/var/lib/webosbrew/lifesgoodwithoutspying.conf-applied"
 HOSTS_GEN="/var/lib/webosbrew/lifesgoodwithoutspying.hosts"
+HOSTS_TARGET="/etc/hosts"
 HOSTS_PENDING="/var/lib/webosbrew/lifesgoodwithoutspying.hosts-pending"
 DNS_BLOCKLIST="/var/lib/webosbrew/lifesgoodwithoutspying.dns"
 CLOCK_SYNC_DELAY=60
@@ -149,13 +150,7 @@ cat_file_for_key() {
     esac
 }
 
-# Exit 0 if our bind mount is currently over /etc/hosts.
-hosts_is_mounted() {
-    grep -q ' /etc/hosts ' /proc/mounts 2>/dev/null
-}
-
-# Distinctive header written into our generated hosts file, used to tell our
-# mount apart from anyone else's.
+# Header in the generated file; identifies our content, not mount ownership.
 NOSPY_MARKER="# lifesgoodwithoutspying - blocked LG ad/ACR/telemetry endpoints"
 
 # A pending SDP grace-period update is identified by a token so an older
@@ -188,11 +183,6 @@ hosts_pending() {
     pending_read || return 1
     [ -n "$pending_pid" ] && [ -n "$pending_token" ] || return 1
     kill -0 "$pending_pid" 2>/dev/null
-}
-
-# Exit 0 only if OUR generated file is the mount currently on top of /etc/hosts.
-hosts_ours_active() {
-    grep -qF "$NOSPY_MARKER" /etc/hosts 2>/dev/null
 }
 
 # Print the lines another tool wrote into our sink $1 after we mounted it, so a
@@ -292,17 +282,14 @@ mfi_flag_release() {
     return 0
 }
 
-# Print the state of /etc/hosts: waiting | ours | external | open.
+# Report a grace period only while our sink is visible.
 hosts_state() {
-    if hosts_pending; then
-        echo "waiting"
-    elif ! hosts_is_mounted; then
-        echo "open"
-    elif hosts_ours_active; then
-        echo "ours"
-    else
-        echo "external"
-    fi
+    case "$(hosts_mount_layout)" in
+        ours) if hosts_pending; then echo waiting; else echo ours; fi ;;
+        base|covered) echo external ;;
+        open) echo open ;;
+        unknown) echo unknown ;;
+    esac
 }
 
 # Seconds left in the SDP grace period. Measured from the worker's start in
@@ -704,6 +691,91 @@ stub_write() {
 
 MOUNTINFO="/proc/self/mountinfo"
 
+# Classify the visible hosts layer without relying on its contents. A foreign
+# base is safe to leave in place; a covering mount can also hide HOSTS_GEN
+# through propagation (#73), so equal file identity alone is not proof.
+hosts_mount_layout() {
+    hosts_layout="$(awk -v target="$HOSTS_TARGET" -v source="$HOSTS_GEN" -v suffix="/${HOSTS_GEN##*/}" '
+        $5 == "/" || $5 == target || $5 == source {
+            if (NF < 10 || $(NF - 3) != "-" || $1 !~ /^[1-9][0-9]*$/ ||
+                $2 !~ /^[1-9][0-9]*$/ || $3 !~ /^[0-9]+:[0-9]+$/ ||
+                $4 !~ /^\// || seen[$1]++) {
+                invalid = 1
+                next
+            }
+            if ($5 == "/") have_root = 1
+            if ($5 == source) source_covered = 1
+            if ($5 == target) {
+                parents[$1] = $2
+                is_parent[$2] = 1
+                if (length($4) >= length(suffix) &&
+                    substr($4, length($4) - length(suffix) + 1) == suffix) {
+                    candidates[$1] = 1
+                    have_candidate = 1
+                }
+                targets++
+            }
+        }
+        END {
+            if (invalid || !have_root) { print "unknown"; exit }
+            if (!targets) { print (source_covered ? "covered" : "open"); exit }
+            # A stacked mount names the mount it covers as its parent. The
+            # unique top must lead back through the entire stack.
+            for (id in parents) if (!(id in is_parent)) { top = id; tops++ }
+            for (id = top; id in parents && depth < targets; id = parents[id]) depth++
+            if (tops != 1 || depth != targets || id in parents) print "unknown"
+            else if (source_covered) print "covered"
+            else if (top in candidates) print "candidate"
+            else print (have_candidate ? "covered" : "base")
+        }' "$MOUNTINFO" 2>/dev/null)" || hosts_layout=unknown
+    case "$hosts_layout" in
+        candidate)
+            if [ "$HOSTS_TARGET" -ef "$HOSTS_GEN" ]; then echo ours; else echo unknown; fi
+            ;;
+        open|base)
+            if [ "$HOSTS_TARGET" -ef "$HOSTS_GEN" ]; then echo unknown; else echo "$hosts_layout"; fi
+            ;;
+        covered) echo covered ;;
+        *) echo unknown ;;
+    esac
+}
+
+hosts_cleanup_blocked() {
+    case "$1" in
+        covered) echo "[-] /etc/hosts cleanup blocked: another mount covers the LGWS sink" ;;
+        unknown) echo "[-] /etc/hosts sink ownership could not be verified" ;;
+    esac
+}
+
+# Leave the foreign base in place, and confirm what is visible after detach.
+hosts_unmount_owned() {
+    hosts_detached=0
+    while :; do
+        hosts_cleanup_layout="$(hosts_mount_layout)"
+        case "$hosts_cleanup_layout" in
+            base|open) return 0 ;;
+            covered|unknown) hosts_cleanup_blocked "$hosts_cleanup_layout"; return 1 ;;
+        esac
+        if [ "$hosts_detached" -ge 5 ]; then
+            echo "[-] /etc/hosts cleanup stopped after five owned layers"
+            return 1
+        fi
+        if ! umount "$HOSTS_TARGET" 2>/dev/null; then
+            # The top may have changed since the ordinary unmount failed.
+            hosts_cleanup_layout="$(hosts_mount_layout)"
+            case "$hosts_cleanup_layout" in
+                base|open) return 0 ;;
+                covered|unknown) hosts_cleanup_blocked "$hosts_cleanup_layout"; return 1 ;;
+            esac
+            if ! umount -l "$HOSTS_TARGET" 2>/dev/null; then
+                echo "[-] failed to unmount the LGWS /etc/hosts sink"
+                return 1
+            fi
+        fi
+        hosts_detached=$((hosts_detached + 1))
+    done
+}
+
 # Exit 0 unless the topmost mount at path $1 is a bind of a file whose path ends
 # in $2. The state file outlives a reboot, so a recorded path may by then hold
 # nothing, or another tool's bind. When the mount table can't be read, this
@@ -724,14 +796,6 @@ mount_is_ours() {
 mount_is_shown() {
     [ -r "$MOUNTINFO" ] || return 1
     mount_is_ours "$1" "$2"
-}
-
-# The root (the file it binds) of the topmost mount at path $1, as the mount
-# table shows it, or nothing when nothing is mounted there or the table can't
-# be read.
-mount_top_root() {
-    [ -r "$MOUNTINFO" ] || return 0
-    awk -v p="$1" '$5 == p { top = $4 } END { if (top != "") print top }' "$MOUNTINFO"
 }
 
 # Unmount our binds at path $1, made from a file whose path ends in $2, down to

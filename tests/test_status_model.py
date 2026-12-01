@@ -23,6 +23,7 @@ const m = S.read(map);
 const hero = S.hero(m, true, false, 30);
 console.log(JSON.stringify({
   verdict: hero.verdict, why: hero.why || null, params: hero.params || null,
+  cls: hero.cls, retry: hero.retry, openLog: hero.openLog,
   dirty: Object.keys(m.dirty).filter(k => m.dirty[k]), saved: Object.keys(m.saved),
   groups: m.groups.map(g => [g.id, g.label, g.procs.map(p => p.name + ':' + p.pip).join(' '),
                             S.groupLine(g).key]),
@@ -138,9 +139,18 @@ class StatusModelTest(unittest.TestCase):
         self.assertEqual((m["verdict"], m["why"]), ("verdict.hostsDown", "why.hostsOther"))
         self.assertEqual(m["sdp"]["cls"], "warn")
         self.assertEqual(model(edit(hosts="open"))["why"], "why.hostsOff")
+        m = model(edit(hosts="unknown"))
+        self.assertEqual((m["verdict"], m["cls"], m["main"], m["sdp"]["cls"]),
+                         ("verdict.hostsUnverified", "is-warn", "disable", "warn"))
+        self.assertEqual((m["retry"], m["openLog"]), ("button.checkAgain", True))
         # With every list off, an unmounted hosts file is expected.
         self.assertEqual(model(edit(hosts="open", saved__domains__sdp="off", applied__domains__sdp="off"))["verdict"],
                          "verdict.protected")
+        self.assertEqual(model(edit(hosts="unknown", saved__domains__sdp="off", applied__domains__sdp="off"))["verdict"],
+                         "verdict.protected")
+        self.assertEqual(model(edit(hosts="unknown", job="running"))["verdict"], "verdict.applying")
+        self.assertEqual(model(edit(hosts="unknown", saved__ads__stop="on", applied__ads__stop="on"))["verdict"],
+                         "verdict.partial")
 
     def test_dns_warnings(self):
         self.assertEqual(model(edit(dns_filter="no"))["verdict"], "verdict.dnsDown")
