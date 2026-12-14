@@ -489,7 +489,7 @@ dns_filter_nat() {
 # status reports, one proc.<group>.<name> line each.
 VOICE_NAMES="voiceinput_network voiceinput_preprocessor voiceinput_hidraw voiceinput_sound voiceconductor voiceclick nlpmanager performer"
 ADS_NAMES="admanager livepick acr2 nudge rdxd uploadd sportsalarm adoverlay-service"
-THINQ_NAMES="trigger_thinq trigger_alexa iot-proxy iot-client mqtt-client lg.thinqai.adapter amazon-alexa-adapter amazon-alexa-vsk"
+THINQ_NAMES="trigger_thinq trigger_alexa iot-proxy iot-client mqtt-client lg.thinqai.adapter amazon-alexa-adapter amazon-alexa-vsk iconnectivity"
 SERVICE_GROUPS="voice ads thinq lan"
 
 # Exceptions: an app the user installed can keep a process of a service group
