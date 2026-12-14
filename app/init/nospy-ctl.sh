@@ -1,4 +1,5 @@
 #!/bin/sh
+unset LD_PRELOAD
 # lifesgoodwithoutspying control helper.
 #
 # Usage:
