@@ -1,12 +1,15 @@
 """Check that stub binds don't stack and that only our own mounts come off."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 
 LIB = Path(__file__).resolve().parents[1] / "app/init/nospy-lib.sh"
+APPLY = LIB.with_name("nospy-apply.sh")
+REMOVE = LIB.with_name("nospy-remove.sh")
 
 # Mount IDs, parent, dev, root, mount point, ... as /proc/self/mountinfo has it.
 MOUNTINFO = """\
@@ -22,7 +25,7 @@ def sh(script, **env):
     full = dict(os.environ, LIB=str(LIB), **env)
     return subprocess.run(
         [os.environ.get("TEST_SHELL", "sh"), "-c", '. "$LIB"\n' + script],
-        env=full, capture_output=True, text=True,
+        env=full, capture_output=True, text=True, timeout=5,
     )
 
 
@@ -143,39 +146,299 @@ class StubMountTest(unittest.TestCase):
         self.assertEqual(self.bind(other), ("rc=0", 2, "ads.stop @P@"))
 
 
-# Our sink on /etc/hosts, then another tool's bind over it, which propagation
-# also lands on our sink file (#73, LG B4, webOS 10.3.2).
-HOSTS_OURS = """\
-22 1 253:1 / / ro,relatime shared:1 - squashfs /dev/root ro
-76 22 179:59 / /var/lib/webosbrew rw shared:39 - ext4 /dev/mmcblk0p59 rw
-2008 50 179:59 /var/lib/webosbrew/lifesgoodwithoutspying.hosts /etc/hosts rw shared:39 - ext4 /dev/mmcblk0p59 rw
+# Scratch mountpoints use real file identity. Only mount/umount change the
+# simulated table and which file is visible at the target.
+MARKER = "# lifesgoodwithoutspying - blocked LG ad/ACR/telemetry endpoints"
+GENERATION = MARKER + " generation 123-456\n"
+OWNED_ROOT = "/lifesgoodwithoutspying.hosts"
+BASE_ROOT = "/update-blocker.hosts"
+FOREIGN_ROOT = "/other.hosts"
+
+HOSTS_HARNESS = """
+MOUNTINFO="$T/mountinfo"
+HOSTS_TARGET="$T/hosts"
+HOSTS_GEN="$T/lifesgoodwithoutspying.hosts"
+HOSTS_PENDING="$T/pending"
+BLOCKDIR="$T/blocklist.d"
+CONF="$T/conf"
+DOMAINS_TMP="$T/domains"
+KEYS_TMP="$T/keys"
+FOREIGN_TMP="$T/foreign"
+DNS_BLOCKLIST="$T/dns"
+DNS_FILTER_INIT="$T/dns-filter"
+DNS_FILTER_STATE="$T/dns-state"
+DNS_FILTER_PID="$T/dns-pid"
+
+umount() {
+    printf 'umount%s\\n' "${2:+ $1}" >> "$T/calls"
+    if [ "$DETACH" = lazy ] && [ "$1" != -l ]; then return 1; fi
+    if [ "$DETACH" = fail ]; then return 1; fi
+    # Fixture IDs increase from bottom to top even when the input is reversed.
+    top=$(awk -v path="$HOSTS_TARGET" '$5 == path && $1 > top { top = $1 } END { print top }' "$MOUNTINFO")
+    [ -n "$top" ] || return 1
+    awk -v top="$top" '$1 != top' "$MOUNTINFO" > "$MOUNTINFO.next" &&
+        mv "$MOUNTINFO.next" "$MOUNTINFO" || return 1
+    if [ "$top" = "$LAST_OWNED" ]; then
+        rm "$HOSTS_TARGET" && ln "$T/base" "$HOSTS_TARGET" || return 1
+    fi
+    [ "$DETACH" != changed ]
+}
+mount() {
+    echo mount >> "$T/calls"
+    [ "$1" = --bind ] && [ "$2" = "$HOSTS_GEN" ] && [ "$3" = "$HOSTS_TARGET" ] || return 1
+    parent=$(awk -v path="$HOSTS_TARGET" '$5 == path && $1 > top { top = $1 } END { print top }' "$MOUNTINFO")
+    rm "$HOSTS_TARGET" && ln "$HOSTS_GEN" "$HOSTS_TARGET" || return 1
+    printf '99 %s 179:59 /%s %s rw - ext4 /dev/mmcblk0p59 rw\\n' "${parent:-22}" "${HOSTS_GEN##*/}" "$HOSTS_TARGET" >> "$MOUNTINFO"
+}
+refresh_jail_hosts() { echo jail >> "$T/calls"; }
 """
-HOSTS_COVERED = HOSTS_OURS + """\
-2866 2008 0:20 /other.hosts /etc/hosts rw shared:5 - tmpfs tmpfs rw
-2870 76 0:20 /other.hosts /var/lib/webosbrew/lifesgoodwithoutspying.hosts rw shared:5 - tmpfs tmpfs rw
+
+
+class HostsMountTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        names = ("apply_hosts", "collect_domains", "mount_generated_hosts", "write_dns_artifact",
+                 "append_sdp_domains", "append_sdp_dns_artifact", "hosts_generation_active",
+                 "schedule_sdp_block")
+        source = APPLY.read_text(encoding="utf-8")
+        cls.apply_functions = "\n".join(
+            re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.M | re.S).group()
+            for name in names
+        )
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.target = self.root / "hosts"
+        self.gen = self.root / "lifesgoodwithoutspying.hosts"
+        self.info = self.root / "mountinfo"
+        self.dns = self.root / "dns"
+        self.pending = self.root / "pending"
+        self.base = self.root / "base"
+        self.base.write_text("127.0.0.1 localhost\n" + GENERATION + "0.0.0.0 base.example\n")
+        self.target.hardlink_to(self.base)
+        self.gen.write_text(self.base.read_text() + GENERATION + "0.0.0.0 ads.example\n")
+        self.dns.write_text("# lifesgoodwithoutspying dns-filter generation 123-456 rules 1\nads.example\n")
+        self.pending.write_text(f"{os.getpid()} 123-456\n")
+        lists = self.root / "blocklist.d"
+        lists.mkdir()
+        (lists / "10-smartad.txt").write_text("ads.example\n")
+        (lists / "45-sdp.txt").write_text("clock.nextlgsdp.com\n")
+        (self.root / "conf").write_text("domains.sdp=off\n")
+
+    def row(self, mid, parent, root, target=None):
+        target = self.target if target is None else target
+        return f"{mid} {parent} 179:59 {root} {target} rw - ext4 /dev/mmcblk0p59 rw\n"
+
+    def table(self, *rows):
+        self.info.write_text(MOUNTINFO + "".join(rows))
+
+    def same_file(self):
+        self.target.unlink()
+        self.target.hardlink_to(self.gen)
+
+    def shell(self, script, *, last_owned=0, detach=""):
+        return sh(HOSTS_HARNESS + self.apply_functions + "\n" + script,
+                  T=str(self.root), LAST_OWNED=str(last_owned), DETACH=detach)
+
+    def calls(self):
+        path = self.root / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def assert_blocked(self, status, reason):
+        contents = [path.read_bytes() for path in (self.gen, self.dns, self.pending)]
+        out = self.shell('hosts_state; if hosts_generation_active 123-456; then exit 3; fi; '
+                         'if apply_hosts; then exit 4; fi; hosts_unmount_owned')
+        self.assertEqual(out.returncode, 1, out)
+        self.assertEqual(out.stdout.splitlines(), [status, reason, reason])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([path.read_bytes() for path in (self.gen, self.dns, self.pending)], contents)
+
+    def test_plain_file_and_base_with_retained_marker(self):
+        for rows, state in (([self.row(40, 22, OWNED_ROOT, str(self.target) + ".backup")], "open"),
+                            ([self.row(40, 22, BASE_ROOT)], "external")):
+            with self.subTest(state=state):
+                self.table(*rows)
+                (self.root / "calls").unlink(missing_ok=True)
+                out = self.shell("hosts_state; apply_hosts && hosts_state && hosts_unmount_owned && hosts_state",
+                                 last_owned=99)
+                self.assertEqual(out.returncode, 0, out)
+                states = [line for line in out.stdout.splitlines() if line in ("open", "external", "ours")]
+                self.assertEqual(states, [state, "ours", state])
+                self.assertEqual(self.calls(), ["mount", "umount"])
+                self.assertIn(self.base.read_text(), self.gen.read_text())
+                self.assertIn(":: ads.example", self.gen.read_text())
+
+    def test_reapply_preserves_base_and_appended_lines_once(self):
+        base = self.row(40, 22, BASE_ROOT)
+        self.table(self.row(99, 40, OWNED_ROOT), base)
+        self.same_file()
+        with self.gen.open("a") as generated:
+            generated.write("0.0.0.0 appended.example\n")
+        out = self.shell("hosts_state; apply_hosts && apply_hosts && hosts_state; hosts_unmount_owned && hosts_state",
+                         last_owned=99)
+        self.assertEqual(out.returncode, 0, out)
+        states = [line for line in out.stdout.splitlines() if line in ("waiting", "ours", "external")]
+        self.assertEqual(states, ["waiting", "ours", "external"])
+        self.assertEqual(self.calls(), ["umount", "mount", "umount", "mount", "umount"])
+        self.assertEqual(self.info.read_text(), MOUNTINFO + base)
+        self.assertEqual(self.target.stat().st_ino, self.base.stat().st_ino)
+        self.assertEqual(self.gen.read_text().count("0.0.0.0 base.example\n"), 1)
+        self.assertEqual(self.gen.read_text().count("0.0.0.0 appended.example\n"), 1)
+
+    def test_propagation_covers_both_paths_even_when_identical(self):
+        self.table(self.row(41, 22, OWNED_ROOT), self.row(42, 41, FOREIGN_ROOT),
+                   self.row(43, 22, FOREIGN_ROOT, self.gen))
+        for same_file in (False, True):
+            with self.subTest(same_file=same_file):
+                if same_file:
+                    self.same_file()
+                self.assert_blocked("external", "[-] /etc/hosts cleanup blocked: another mount covers the LGWS sink")
+
+    def test_reversed_foreign_cover_without_propagation(self):
+        self.table(self.row(42, 41, FOREIGN_ROOT), self.row(41, 22, OWNED_ROOT))
+        self.assert_blocked("external", "[-] /etc/hosts cleanup blocked: another mount covers the LGWS sink")
+
+    def test_can_only_peel_owned_layers_above_foreign_cover(self):
+        rows_below = self.row(42, 41, FOREIGN_ROOT) + self.row(41, 22, OWNED_ROOT)
+        self.same_file()
+        for detach in ("", "changed"):
+            with self.subTest(ordinary_umount_reports_failure=bool(detach)):
+                self.table(self.row(43, 42, OWNED_ROOT), rows_below)
+                (self.root / "calls").unlink(missing_ok=True)
+                self.same_file()
+                out = self.shell("hosts_unmount_owned", last_owned=43, detach=detach)
+                self.assertEqual(out.returncode, 1, out)
+                self.assertEqual(self.calls(), ["umount"])
+                self.assertEqual(self.info.read_text(), MOUNTINFO + rows_below)
+
+    def test_ambiguous_or_unavailable_evidence_blocks_changes(self):
+        a = self.row(41, 22, OWNED_ROOT)
+        b = self.row(42, 22, FOREIGN_ROOT)
+        cases = {
+            "missing": None, "read error": self.root, "empty": "", "no root": a,
+            "malformed root": MOUNTINFO.replace("253:1", "invalid") + a,
+            "truncated row": MOUNTINFO + f"41 22 179:59 {OWNED_ROOT} {self.target}\n",
+            "duplicate id": MOUNTINFO + a + a,
+            "two tops": MOUNTINFO + a + b,
+            "cycle": MOUNTINFO + a + self.row(42, 43, FOREIGN_ROOT) + self.row(43, 42, FOREIGN_ROOT),
+            "different inode": MOUNTINFO + a,
+        }
+        for case, table in cases.items():
+            with self.subTest(case=case):
+                if table is None:
+                    self.info.unlink(missing_ok=True)
+                elif table == self.root:
+                    self.info.mkdir()
+                else:
+                    self.info.write_text(table)
+                self.assert_blocked("unknown", "[-] /etc/hosts sink ownership could not be verified")
+                if table == self.root:
+                    self.info.rmdir()
+
+    def test_open_or_base_must_not_alias_the_source(self):
+        self.same_file()
+        for rows in ([], [self.row(41, 22, "/not" + OWNED_ROOT[1:])]):
+            self.table(*rows)
+            self.assert_blocked("unknown", "[-] /etc/hosts sink ownership could not be verified")
+
+    def test_failed_or_lazy_detach_and_readback(self):
+        for detach, rc, calls in (("fail", 1, ["umount", "umount -l"]),
+                                  ("lazy", 0, ["umount", "umount -l"]),
+                                  ("changed", 0, ["umount"])):
+            with self.subTest(detach=detach):
+                self.table(self.row(41, 22, OWNED_ROOT))
+                (self.root / "calls").unlink(missing_ok=True)
+                self.same_file()
+                out = self.shell("hosts_unmount_owned", last_owned=41, detach=detach)
+                self.assertEqual(out.returncode, rc, out)
+                self.assertEqual(self.calls(), calls)
+                self.assertEqual(self.info.read_text(), MOUNTINFO + (self.row(41, 22, OWNED_ROOT) if rc else ""))
+
+    def test_six_owned_layers_exceed_the_detach_limit(self):
+        first = self.row(41, 22, OWNED_ROOT)
+        self.table(first, *(self.row(mid, mid - 1, OWNED_ROOT) for mid in range(42, 47)))
+        self.same_file()
+        out = self.shell("hosts_unmount_owned", last_owned=41)
+        self.assertEqual(out.returncode, 1, out)
+        self.assertEqual(self.calls(), ["umount"] * 5)
+        self.assertEqual(self.info.read_text(), MOUNTINFO + first)
+
+    def test_dns_publish_failure_cannot_remove_a_new_foreign_cover(self):
+        self.table(self.row(40, 22, BASE_ROOT))
+        out = self.shell("""
+write_dns_artifact() {
+    printf '100 99 0:20 /other.hosts %s rw - tmpfs tmpfs rw\\n' "$HOSTS_TARGET" >> "$MOUNTINFO"
+    return 1
+}
+apply_hosts
+""")
+        self.assertEqual(out.returncode, 1, out)
+        self.assertEqual(self.calls(), ["mount"])
+        self.assertIn("/etc/hosts cleanup incomplete after DNS artifact failure", out.stdout)
+
+    def test_delayed_sdp_writes_only_for_exact_owned_generation(self):
+        os.mkfifo(self.root / "grace")
+        self.same_file()
+        self.table(self.row(41, 22, OWNED_ROOT))
+        self.gen.write_text(GENERATION.replace("123-456", "123-4567"))
+        (self.root / "conf").write_text("domains.sdp=on\ndns.filter=on\n")
+        script = """
+sleep() { read -r released < "$T/grace"; }
+CLOCK_SYNC_DELAY=1
+schedule_sdp_block 123-456
+echo go > "$T/grace"
+wait "$pending_pid"
 """
+        dns_init = self.root / "dns-filter"
+        dns_init.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$T/calls"\n')
+        dns_init.chmod(0o700)
+        (self.root / "dns-state").touch()
+        dns_before = self.dns.read_bytes()
+        for label in ("different token", "foreign", "owned"):
+            with self.subTest(label=label):
+                if label != "different token":
+                    self.gen.write_text(GENERATION)
+                if label == "foreign":
+                    self.table(self.row(42, 41, FOREIGN_ROOT), self.row(41, 22, OWNED_ROOT))
+                if label == "owned":
+                    self.table(self.row(41, 22, OWNED_ROOT))
+                out = self.shell(script)
+                self.assertEqual(out.returncode, 0, out)
+                self.assertFalse(self.pending.exists())
+                if label == "owned":
+                    self.assertIn(":: clock.nextlgsdp.com\n", self.target.read_text())
+                    self.assertIn("clock.nextlgsdp.com\n", self.dns.read_text())
+                    self.assertEqual(self.calls(), ["jail", "reload"])
+                else:
+                    self.assertNotIn("clock.nextlgsdp.com", self.target.read_text())
+                    self.assertEqual(self.dns.read_bytes(), dns_before)
+                    self.assertEqual(self.calls(), [])
 
-
-class MountTopRootTest(unittest.TestCase):
-    def top(self, info_text, path):
-        with tempfile.TemporaryDirectory() as tmp:
-            info = Path(tmp) / "mountinfo"
-            info.write_text(info_text, encoding="utf-8")
-            out = sh('MOUNTINFO="$M"; mount_top_root "$P"', M=str(info), P=path)
-        self.assertEqual(out.returncode, 0)
-        return out.stdout.strip()
-
-    def test_sink_file_is_not_covered_by_our_own_bind(self):
-        self.assertEqual(self.top(HOSTS_OURS, "/var/lib/webosbrew/lifesgoodwithoutspying.hosts"), "")
-
-    def test_another_bind_over_ours_covers_the_sink_file(self):
-        self.assertEqual(self.top(HOSTS_COVERED, "/var/lib/webosbrew/lifesgoodwithoutspying.hosts"),
-                         "/other.hosts")
-        self.assertEqual(self.top(HOSTS_COVERED, "/etc/hosts"), "/other.hosts")
-
-    def test_unreadable_table_answers_nothing(self):
-        out = sh('MOUNTINFO=/nonexistent/mountinfo; mount_top_root /etc/hosts')
-        self.assertEqual((out.returncode, out.stdout), (0, ""))
+    def test_disable_reports_either_failure_after_restoring_services(self):
+        # Run only the cleanup stage, not the executable's root setup.
+        cleanup = REMOVE.read_text(encoding="utf-8").split("\ndns_remove_ok=1\n", 1)[1]
+        dns_init = self.root / "dns-filter"
+        dns_init.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$T/calls"\nexit "$DNS_RC"\n')
+        dns_init.chmod(0o700)
+        (self.root / "dns-state").touch()
+        for conflict, dns_rc in ((False, 0), (False, 1), (True, 0), (True, 1)):
+            with self.subTest(conflict=conflict, dns_rc=dns_rc):
+                (self.root / "calls").unlink(missing_ok=True)
+                if conflict:
+                    self.table(self.row(41, 22, OWNED_ROOT), self.row(42, 41, FOREIGN_ROOT))
+                else:
+                    self.table(self.row(40, 22, BASE_ROOT))
+                out = self.shell(f"""
+export DNS_RC={dns_rc}
+jail_hosts_sync() {{ echo jail >> "$T/calls"; echo 0; }}
+mfi_flag_release() {{ echo mfi >> "$T/calls"; }}
+services_restore() {{ echo restore >> "$T/calls"; }}
+dns_remove_ok=1
+""" + cleanup)
+                self.assertEqual(out.returncode, int(conflict or dns_rc), out)
+                self.assertEqual(self.calls(), ["disable", "jail", "mfi", "restore"])
+                self.assertEqual("resolve the mount conflict before uninstalling" in out.stdout, conflict)
+                self.assertEqual("DNS handoff rollback operations failed" in out.stdout, bool(dns_rc))
 
 
 if __name__ == "__main__":

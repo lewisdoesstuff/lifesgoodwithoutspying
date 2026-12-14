@@ -132,10 +132,10 @@ window.nospyStatus = (function () {
             running: running,
             unknown: unknown,
             stopped: stopped,
-            // With a domain list on, our hosts file should be on top: 'open'
-            // means it isn't mounted, 'external' that another one covers it.
+            // With a domain list on, warn if our hosts mount is missing,
+            // covered by another mount, or cannot be verified.
             hostsDown: enabled && Object.keys(live).some(function (k) { return k.indexOf('domains.') === 0 && live[k]; }) &&
-                (map.hosts === 'open' || map.hosts === 'external') ? map.hosts : '',
+                (map.hosts === 'open' || map.hosts === 'external' || map.hosts === 'unknown') ? map.hosts : '',
             dnsDown: !!live['dns.filter'] && map.dns_filter !== 'yes',
             // The kernel can't do the NAT the DNS filter needs.
             dnsUnsupported: map.dns_filter_supported === 'no',
@@ -169,6 +169,8 @@ window.nospyStatus = (function () {
             return { verdict: 'verdict.unverified', cls: 'is-warn', why: 'why.unknown',
                 params: { groups: model.unknown }, retry: 'button.checkAgain' };
         }
+        if (model.hostsDown === 'unknown')
+            return { verdict: 'verdict.hostsUnverified', cls: 'is-warn', retry: 'button.checkAgain', openLog: true };
         if (model.hostsDown) {
             return { verdict: 'verdict.hostsDown', cls: 'is-danger', openLog: true,
                 why: model.hostsDown === 'external' ? 'why.hostsOther' : 'why.hostsOff' };

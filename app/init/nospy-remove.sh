@@ -17,27 +17,22 @@ rm -f "$DNS_RETRY_TOKEN"
 DNS_FILTER_INIT="$DIR/nospy-dns-filter.sh"
 DNS_FILTER_STATE="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.state"
 DNS_FILTER_PID="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.pid"
-remove_ok=1
+dns_remove_ok=1
 if [ -f "$DNS_FILTER_STATE" ] || [ -f "$DNS_FILTER_PID" ]; then
     if [ -x "$DNS_FILTER_INIT" ]; then
-        "$DNS_FILTER_INIT" disable || remove_ok=0
+        "$DNS_FILTER_INIT" disable || dns_remove_ok=0
     else
         echo "[-] DNS filter rollback script is missing; state retained"
-        remove_ok=0
+        dns_remove_ok=0
     fi
 fi
 
-if hosts_ours_active; then
-    # lazy fallback so a busy file still detaches
-    if umount /etc/hosts 2>/dev/null || umount -l /etc/hosts 2>/dev/null; then
-        echo "[+] /etc/hosts sink removed"
-    else
-        echo "[-] failed to unmount /etc/hosts (will clear on reboot)"
-    fi
-elif hosts_is_mounted; then
-    echo "[~] /etc/hosts is mounted by something else; leaving it alone"
+hosts_remove_ok=1
+if hosts_unmount_owned; then
+    echo "[+] no LGWS /etc/hosts sink remains mounted"
 else
-    echo "[~] /etc/hosts was not overridden"
+    hosts_remove_ok=0
+    echo "[-] /etc/hosts sink removal could not be confirmed; resolve the mount conflict before uninstalling"
 fi
 # Give app jails that copied our sink LG's table back.
 jails="$(jail_hosts_sync)"
@@ -50,9 +45,9 @@ mfi_flag_release
 # back on, or they stay down until the next reboot.
 services_restore
 
-if [ "$remove_ok" -ne 1 ]; then
+if [ "$dns_remove_ok" -ne 1 ]; then
     echo "[-] one or more DNS handoff rollback operations failed"
-    exit 1
 fi
+[ "$dns_remove_ok" -eq 1 ] && [ "$hosts_remove_ok" -eq 1 ] || exit 1
 
 echo "==== done ===="
