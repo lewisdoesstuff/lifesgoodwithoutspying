@@ -311,12 +311,23 @@ class HostsMountTest(unittest.TestCase):
                 self.assertEqual(self.calls(), ["umount"])
                 self.assertEqual(self.info.read_text(), MOUNTINFO + rows_below)
 
+    def test_root_mount_with_parent_zero_is_valid(self):
+        # webOS 4.4 reports parent mount ID 0 for the root mount (#95).
+        self.info.write_text(MOUNTINFO.replace("22 1 253:1", "22 0 253:1"))
+        out = self.shell("hosts_state; apply_hosts && hosts_state && hosts_unmount_owned && hosts_state",
+                         last_owned=99)
+        self.assertEqual(out.returncode, 0, out)
+        states = [line for line in out.stdout.splitlines() if line in ("open", "external", "ours")]
+        self.assertEqual(states, ["open", "ours", "open"])
+        self.assertEqual(self.calls(), ["mount", "umount"])
+
     def test_ambiguous_or_unavailable_evidence_blocks_changes(self):
         a = self.row(41, 22, OWNED_ROOT)
         b = self.row(42, 22, FOREIGN_ROOT)
         cases = {
             "missing": None, "read error": self.root, "empty": "", "no root": a,
             "malformed root": MOUNTINFO.replace("253:1", "invalid") + a,
+            "non-root parent zero": MOUNTINFO.replace("22 1 253:1", "22 0 253:1") + self.row(41, 0, OWNED_ROOT),
             "truncated row": MOUNTINFO + f"41 22 179:59 {OWNED_ROOT} {self.target}\n",
             "duplicate id": MOUNTINFO + a + a,
             "two tops": MOUNTINFO + a + b,

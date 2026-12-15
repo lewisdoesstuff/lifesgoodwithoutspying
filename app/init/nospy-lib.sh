@@ -697,9 +697,10 @@ MOUNTINFO="/proc/self/mountinfo"
 hosts_mount_layout() {
     hosts_layout="$(awk -v target="$HOSTS_TARGET" -v source="$HOSTS_GEN" -v suffix="/${HOSTS_GEN##*/}" '
         $5 == "/" || $5 == target || $5 == source {
+            # The root mount may report parent mount ID 0 on older webOS (#95).
             if (NF < 10 || $(NF - 3) != "-" || $1 !~ /^[1-9][0-9]*$/ ||
-                $2 !~ /^[1-9][0-9]*$/ || $3 !~ /^[0-9]+:[0-9]+$/ ||
-                $4 !~ /^\// || seen[$1]++) {
+                ($5 == "/" ? $2 !~ /^[0-9]+$/ : $2 !~ /^[1-9][0-9]*$/) ||
+                $3 !~ /^[0-9]+:[0-9]+$/ || $4 !~ /^\// || seen[$1]++) {
                 invalid = 1
                 next
             }
