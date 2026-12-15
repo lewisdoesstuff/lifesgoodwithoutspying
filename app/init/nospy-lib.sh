@@ -278,6 +278,89 @@ domain_allow_set() {
     return 0
 }
 
+domain_allow_list() {
+    dl_category="${1:-}"
+    if [ "$#" -ne 1 ] || [ -z "$dl_category" ]; then
+        echo "unknown category: $dl_category" >&2
+        return 2
+    fi
+    dl_file="$(cat_file_for_key "$dl_category")"
+    if [ -z "$dl_file" ]; then
+        echo "unknown category: $dl_category" >&2
+        return 2
+    fi
+    if [ ! -f "$BLOCKDIR/$dl_file" ]; then
+        echo "category list missing: $dl_file" >&2
+        return 1
+    fi
+    if ! domain_allow_validate_file "$DOMAIN_ALLOW" ||
+        ! domain_allow_validate_file "$DOMAIN_ALLOW_APPLIED"; then
+        echo "hostname exception settings are unavailable" >&2
+        return 1
+    fi
+    dl_sel="/tmp/lifesgoodwithoutspying.domain-list.$$"
+    if ! grep -v '^[[:space:]]*#' "$BLOCKDIR/$dl_file" |
+        grep -v '^[[:space:]]*$' | LC_ALL=C sort -u > "$dl_sel"; then
+        rm -f "$dl_sel"
+        echo "category list unreadable: $dl_file" >&2
+        return 1
+    fi
+    if [ ! -s "$dl_sel" ]; then
+        rm -f "$dl_sel"
+        return 0
+    fi
+    dl_allow="$DOMAIN_ALLOW"
+    [ -f "$dl_allow" ] || dl_allow=""
+    dl_applied="$DOMAIN_ALLOW_APPLIED"
+    [ -f "$dl_applied" ] || dl_applied=""
+    {
+        for dl_key in $(domain_keys); do
+            dl_other="$(cat_file_for_key "$dl_key")"
+            [ -n "$dl_other" ] && [ -f "$BLOCKDIR/$dl_other" ] || continue
+            if [ "$dl_other" = "$dl_file" ]; then
+                awk -v key="$dl_key" '{ print $0 "\t" key }' "$dl_sel"
+            else
+                awk -v key="$dl_key" '
+                    NR == FNR { selected[$0] = 1; next }
+                    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                    ($0 in selected) { print $0 "\t" key }
+                ' "$dl_sel" "$BLOCKDIR/$dl_other"
+            fi
+        done
+    } | awk -v sel="$dl_sel" -v allow="$dl_allow" -v applied="$dl_applied" -v category="$dl_category" '
+        BEGIN {
+            if (allow != "") while ((getline line < allow) > 0)
+                if (line != "") saved[line] = 1
+            if (applied != "") while ((getline line < applied) > 0)
+                if (line != "") applied_set[line] = 1
+            while ((getline host < sel) > 0)
+                if (host != "") selected[host] = 1
+            if (allow != "") close(allow)
+            if (applied != "") close(applied)
+            close(sel)
+        }
+        {
+            i = index($0, "\t")
+            if (i <= 0) next
+            host = substr($0, 1, i - 1)
+            key = substr($0, i + 1)
+            if (members[host] == "") members[host] = key
+            else if (index("," members[host] ",", "," key ",") == 0)
+                members[host] = members[host] "," key
+        }
+        END {
+            for (host in selected) {
+                s = (host in saved) ? "allow" : "inherit"
+                a = (host in applied_set) ? "allow" : "inherit"
+                printf "%s\t%s\t%s\t%s\n", host, s, a, members[host]
+            }
+        }
+    ' | LC_ALL=C sort
+    dl_rc=$?
+    rm -f "$dl_sel"
+    return "$dl_rc"
+}
+
 domain_allow_state() {
     if ! domain_allow_validate_file "$DOMAIN_ALLOW" ||
         ! domain_allow_validate_file "$DOMAIN_ALLOW_APPLIED"; then
