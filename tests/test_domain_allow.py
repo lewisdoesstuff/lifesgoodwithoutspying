@@ -1,5 +1,6 @@
 """Hostname allow sidecar helpers in nospy-lib.sh."""
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -7,7 +8,9 @@ import unittest
 from pathlib import Path
 
 
-LIB = Path(__file__).resolve().parents[1] / "app/init/nospy-lib.sh"
+ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "app/init/nospy-lib.sh"
+CTL = ROOT / "app/init/nospy-ctl.sh"
 SHELL = os.environ.get("TEST_SHELL", "sh")
 
 
@@ -189,6 +192,91 @@ class DomainAllowTest(unittest.TestCase):
         if os.geteuid() != 0:
             out = self.sh("domain_allow_state")
             self.assertEqual(out.stdout.strip(), "unavailable")
+
+    def test_list_rows_include_saved_applied_and_all_memberships(self):
+        self.allow.write_text("shared.example\nthinq.example\n", encoding="utf-8")
+        self.applied.write_text("shared.example\n", encoding="utf-8")
+        out = self.sh('domain_allow_list domains.smartad')
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(out.stdout.splitlines(), [
+            "ads.example\tinherit\tinherit\tdomains.smartad",
+            "shared.example\tallow\tallow\tdomains.smartad,domains.thinq",
+        ])
+        out = self.sh('domain_allow_list domains.thinq')
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(out.stdout.splitlines(), [
+            "shared.example\tallow\tallow\tdomains.smartad,domains.thinq",
+            "thinq.example\tallow\tinherit\tdomains.thinq",
+        ])
+
+        for script, rc in (
+            ("domain_allow_list domains.unknown", 2),
+            ("domain_allow_list", 2),
+            ("domain_allow_list domains.smartad extra", 2),
+        ):
+            with self.subTest(script=script):
+                out = self.sh(script)
+                self.assertEqual(out.returncode, rc, out)
+                self.assertEqual(out.stdout, "")
+                self.assertTrue(out.stderr.strip())
+
+        self.blockdir.joinpath("45-sdp.txt").unlink()
+        out = self.sh("domain_allow_list domains.sdp")
+        self.assertEqual(out.returncode, 1, out)
+        self.assertEqual(out.stdout, "")
+
+        for path in (self.allow, self.applied):
+            self.allow.write_text("shared.example\n", encoding="utf-8")
+            self.applied.write_text("shared.example\n", encoding="utf-8")
+            path.write_text("bad name\n", encoding="utf-8")
+            with self.subTest(malformed=path.name):
+                out = self.sh("domain_allow_list domains.smartad")
+                self.assertEqual(out.returncode, 1, out)
+                self.assertEqual(out.stdout, "")
+                self.assertTrue(out.stderr.strip())
+
+    def test_ctl_dispatches_domain_commands_and_rejects_bad_input(self):
+        out = subprocess.run(
+            [SHELL, str(CTL), "domains-list", "domains.unknown"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(out.returncode, 2, out)
+        self.assertTrue(out.stderr.strip())
+        for args in (("domain-allow", "unknown.example", "allow"),
+                     ("domain-allow", "shared.example", "maybe"),
+                     ("domain-allow",)):
+            with self.subTest(args=args):
+                out = subprocess.run(
+                    [SHELL, str(CTL), *args],
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(out.returncode, 2, out)
+                self.assertTrue(out.stderr.strip())
+
+    def test_blocklist_count_subtracts_saved_allow_when_available(self):
+        source = CTL.read_text(encoding="utf-8")
+        match = re.search(r"^blocklist_count\(\) \{\n.*?^\}", source, re.M | re.S)
+        self.assertIsNotNone(match, "blocklist_count function not found")
+        tmp = self.root / "count.tmp"
+        harness = (
+            '. "$LIB"\n'
+            'BLOCKDIR=%s\n'
+            'DOMAIN_ALLOW=%s\n'
+            'DOMAIN_ALLOW_APPLIED=%s\n'
+            'CONF=%s\n'
+            'TMP=%s\n'
+            'is_on() { [ "$1" = domains.smartad ]; }\n'
+            % (q(self.blockdir), q(self.allow), q(self.applied),
+               q(self.root / "conf"), q(tmp))
+        ) + match.group(0) + "\nblocklist_count\n"
+        self.allow.write_text("shared.example\n", encoding="utf-8")
+        out = self.sh(harness)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(out.stdout.strip(), "1")
+        self.allow.write_text("bad name\n", encoding="utf-8")
+        out = self.sh(harness)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(out.stdout.strip(), "2")
 
     def test_filter_drops_listed_names_and_preserves_order(self):
         self.allow.write_text("ads.example\n", encoding="utf-8")
