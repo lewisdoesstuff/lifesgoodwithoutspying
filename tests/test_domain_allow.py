@@ -278,6 +278,43 @@ class DomainAllowTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out)
         self.assertEqual(out.stdout.strip(), "2")
 
+    def test_apply_preflight_refuses_malformed_allow_before_config_snapshot(self):
+        copy = self.root / "applycopy"
+        state = copy / "state"
+        (copy / "blocklist.d").mkdir(parents=True)
+        state.mkdir()
+        apply_source = (
+            (ROOT / "app/init/nospy-apply.sh").read_text(encoding="utf-8")
+            .replace("/var/lib/webosbrew", str(state))
+            .replace(
+                'cat "$CONF" > "$CONF_APPLIED" 2>/dev/null || : > "$CONF_APPLIED"',
+                'cat "$CONF" > "$CONF_APPLIED" 2>/dev/null || : > "$CONF_APPLIED"\nexit 77',
+            )
+        )
+        (copy / "nospy-apply.sh").write_text(apply_source, encoding="utf-8")
+        (copy / "nospy-lib.sh").write_text(
+            LIB.read_text(encoding="utf-8").replace("/var/lib/webosbrew", str(state)),
+            encoding="utf-8")
+        conf = state / "lifesgoodwithoutspying.conf"
+        conf.write_text("domains.sdp=off\n", encoding="utf-8")
+        applied_conf = state / "lifesgoodwithoutspying.conf-applied"
+        applied_conf.write_text("previous-config\n", encoding="utf-8")
+        allow = state / "lifesgoodwithoutspying.domain-allow"
+        allow.write_text("bad name\n", encoding="utf-8")
+        applied_allow = state / "lifesgoodwithoutspying.domain-allow-applied"
+        applied_allow.write_text("shared.example\n", encoding="utf-8")
+
+        out = subprocess.run(
+            [SHELL, str(copy / "nospy-apply.sh")],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(out.returncode, 1, out)
+        log = (state / "lifesgoodwithoutspying.log").read_text(encoding="utf-8")
+        self.assertIn("hostname exceptions unavailable; refusing to apply", log)
+        self.assertEqual(conf.read_text(encoding="utf-8"), "domains.sdp=off\n")
+        self.assertEqual(applied_conf.read_text(encoding="utf-8"), "previous-config\n")
+        self.assertEqual(applied_allow.read_text(encoding="utf-8"), "shared.example\n")
+
     def test_filter_drops_listed_names_and_preserves_order(self):
         self.allow.write_text("ads.example\n", encoding="utf-8")
         out = self.sh(
