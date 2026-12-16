@@ -29,14 +29,15 @@ REMOVE="$DIR/nospy-remove.sh"
 
 # Count each enabled domain once, as a host can sit in more than one category.
 blocklist_count() {
-    domain_keys > "$TMP"
-    while IFS= read -r key; do
-        is_on "$key" || continue
+    conf_effective "$CONF" > "$TMP"
+    set --
+    while IFS='=' read -r key value; do
+        case "$key:$value" in domains.*:on) ;; *) continue ;; esac
         file="$(cat_file_for_key "$key")"
-        [ -n "$file" ] || continue
-        [ -f "$DIR/blocklist.d/$file" ] || continue
-        grep -v '^[[:space:]]*#' "$DIR/blocklist.d/$file" | grep -v '^[[:space:]]*$'
-    done < "$TMP" | awk '!seen[$0]++ { n++ } END { print n + 0 }'
+        [ -f "$DIR/blocklist.d/$file" ] && set -- "$@" "$DIR/blocklist.d/$file"
+    done < "$TMP"
+    # With no enabled files, read an empty file instead of waiting on stdin.
+    awk '!/^[[:space:]]*(#|$)/ && !seen[$0]++ { n++ } END { print n + 0 }' /dev/null "$@"
     rm -f "$TMP"
 }
 

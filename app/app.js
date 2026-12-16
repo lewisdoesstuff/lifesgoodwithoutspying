@@ -226,14 +226,14 @@
         });
     }
     function renderPanes() {
-        var usable = root === true && !!model;
+        var usable = !!model;
         var noNat = usable && model.dnsUnsupported;
         each('.item[data-key]', function (btn) {
             var key = btn.getAttribute('data-key'), on = usable && !!model.saved[key];
             btn.classList.toggle('on', on);
             btn.classList.toggle('pend', usable && !!model.dirty[key]);
             btn.setAttribute('aria-checked', on ? 'true' : 'false');
-            btn.disabled = busy || !usable;
+            btn.disabled = busy || root !== true || !usable;
             // A TV without iptables NAT can't run the DNS filter at all.
             btn.hidden = noNat && NAT_KEYS.indexOf(key) !== -1;
         });
@@ -306,7 +306,7 @@
             function (btn) { return btn.getAttribute('data-key'); });
     }
     function renderRail() {
-        var usable = root === true && !!model;
+        var usable = !!model;
         each('.rail [data-pane]', function (btn) {
             btn.disabled = busy;
         });
@@ -338,7 +338,11 @@
         byId('btn-language').disabled = busy;
     }
     function render() {
-        renderHero(status.hero(model, root, applying, graceLeft()));
+        // A snapshot can populate the panels, but never confirm protection or root.
+        if (root === undefined && model)
+            renderHero({ verdict: 'verdict.refreshing', why: 'why.cached', busy: true });
+        else
+            renderHero(status.hero(model, root, applying, graceLeft()));
         renderStatus();
         renderExceptions();
         renderPanes();
@@ -394,15 +398,38 @@
                 refresh({ quiet: true });
         }, STATUS_POLL_MS);
     }
+    var CACHE_KEY = 'nospy.status.v1';
+    function restoreStatus() {
+        try {
+            var map = JSON.parse(window.localStorage.getItem(CACHE_KEY));
+            if (map && /^(on|off)$/.test(map.autostart) && map['saved.domains.sdp'])
+                model = status.read(map);
+        }
+        catch (e) { /* Storage may be unavailable or contain invalid JSON. */ }
+    }
     function setStatus(map) {
         statusMap = map;
         model = map ? status.read(map) : null;
         updateGrace();
+        try {
+            // A countdown or job left over from a previous session is misleading.
+            if (model && !model.sdpWait && !model.jobRunning)
+                window.localStorage.setItem(CACHE_KEY, JSON.stringify(map));
+            else
+                window.localStorage.removeItem(CACHE_KEY);
+        }
+        catch (e) { /* The live view works without storage. */ }
     }
+    // Relaunch and visibilitychange can both fire on the same resume.
+    var refreshing = null;
     function refresh(options) {
+        if (refreshing)
+            return refreshing;
         var quiet = !!(options && options.quiet);
+        if (quiet && busy)
+            return Promise.resolve();
         stopStatusPolling();
-        return tv.hbc('checkRoot', {}, null, true).then(function () {
+        refreshing = tv.hbc('checkRoot', {}, null, true).then(function () {
             return true;
         }, function (e) {
             // Only a plain returnValue:false answer means "not root".
@@ -410,26 +437,32 @@
                 return false;
             throw e;
         }).then(function (isRoot) {
-            root = isRoot;
             if (!isRoot) {
+                root = false;
                 setStatus(null);
                 return null;
             }
             return tv.ctl('status', quiet).then(function (r) {
-                setStatus(tv.parseStatus(r.stdoutString));
+                var map = tv.parseStatus(r.stdoutString);
+                if (map.autostart !== 'on' && map.autostart !== 'off')
+                    throw new Error('Missing status');
+                setStatus(map);
+                root = true;
             });
         }).catch(function (e) {
             // A quiet poll keeps the last state visible and retries; a manual
             // refresh shows that the TV didn't answer.
-            if (!quiet) {
+            if (!quiet || root === undefined) {
                 root = null;
                 setStatus(null);
                 log('status: ' + errmsg(e));
             }
         }).then(function () {
+            refreshing = null;
             render();
             scheduleStatusPolling();
         });
+        return refreshing;
     }
 
     // ------------------------------------------------------------ actions
@@ -444,6 +477,7 @@
         render();
         log('> ' + label);
         return Promise.resolve()
+            .then(function () { return refreshing; })
             .then(fn)
             .then(then)
             .catch(function (e) {
@@ -536,6 +570,7 @@
             el.hidden = false;
         }
     }).catch(function () { });
+    restoreStatus();
     tv.appInfo().then(function (info) {
         appVersion = info.version || '';
         render();
