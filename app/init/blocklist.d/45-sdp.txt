@@ -184,3 +184,6 @@ ua.rdx2.nextlgsdp.com
 us.rdx2.nextlgsdp.com
 vn.rdx2.nextlgsdp.com
 za.rdx2.nextlgsdp.com
+# Regional SDP-tree host, from furkan-bayrak/lg-tv-blocklist and
+# TheShawnMiranda/LG-TV-Ad-Block (#77; verified resolving 2026-11-17)
+us.lgtvsdp.com
