@@ -124,15 +124,15 @@ class OverrideRoundTripTest(unittest.TestCase):
             services = Path(tmp) / "services.d"
             services.mkdir()
             for name in ("performer.service", "thinqai.service"):
-                (services / name).write_text(textwrap.dedent(SERVICES[name]), encoding="utf-8")
-            out = sh(ROUND_TRIP, T=tmp, D=str(services))
+                (services / name).write_text(textwrap.dedent(SERVICES[name]), encoding="utf-8", newline="\n")
+            out = sh(ROUND_TRIP, T=Path(tmp).as_posix(), D=services.as_posix())
             self.assertEqual(out.returncode, 0, out.stderr)
-            text = out.stdout.replace(tmp, "@T@")
+            text = out.stdout.replace(Path(tmp).as_posix(), "@T@")
         self.assertEqual(text.splitlines(), [
             "[+] hub rescanned the service files",
             "[+] hub rescanned the service files",
             "state:",
-            "domains.thinq @T@/services.d/thinqai.service",
+            "domains.thinq @T@/services.d/thinqai.service /usr/sbin/lg.thinqai.adapter",
             "mounted:",
             "@T@/services.d/thinqai.service",
             "copy:",
