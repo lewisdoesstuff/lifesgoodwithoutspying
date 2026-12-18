@@ -389,11 +389,11 @@ apply_stub_category() {
 
     "$exec_fn" > "$EXECS_TMP"
     answered="$(answered_in "$EXECS_TMP")"
+    for service in $answered; do
+        answer_stop "$service"
+    done
 
     if ! is_on "$key"; then
-        for service in $answered; do
-            answer_stop "$service"
-        done
         stub_clear_key "$key"
         services_rescan
         if has_unit_manager; then
@@ -407,12 +407,6 @@ apply_stub_category() {
         return 0
     fi
 
-    for service in $answered; do
-        if ! answer_running "$service" || answer_claimed "$service"; then
-            answer_stop "$service"
-        fi
-    done
-
     if has_unit_manager; then
         "$unit_fn" > "$UNITS_TMP"
         while IFS= read -r unit; do
@@ -422,11 +416,21 @@ apply_stub_category() {
     fi
 
     stub_write
-    stub_sync_key "$key" "$EXECS_TMP"
-    if [ "$STUB_SHARED" -gt 0 ]; then
-        echo "[+] $key: stubbed $STUB_MOUNTED executable(s), $STUB_SHARED more through a shared jail mount"
+    stub_clear_key "$key"
+    n=0
+    shared=0
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        stub_mount "$key" "$path"
+        case $? in
+            0) n=$((n + 1)) ;;
+            2) shared=$((shared + 1)) ;;
+        esac
+    done < "$EXECS_TMP"
+    if [ "$shared" -gt 0 ]; then
+        echo "[+] $key: stubbed $n executable(s), $shared more through a shared jail mount"
     else
-        echo "[+] $key: stubbed $STUB_MOUNTED executable(s)"
+        echo "[+] $key: stubbed $n executable(s)"
     fi
 
     # Services the hub starts through the jailer get a fresh /usr without the
@@ -442,12 +446,11 @@ apply_stub_category() {
         done < "$SERVICES_TMP"
         [ "$n" -eq 0 ] || echo "[+] $key: pointed $n jailed service(s) at the stub"
     fi
+    services_rescan
 
     kill_by_paths "$EXECS_TMP"
     for service in $answered; do
-        if ! answer_running "$service"; then
-            answer_start "$service"
-        fi
+        answer_start "$service"
     done
 }
 
@@ -606,7 +609,6 @@ apply_airplay
 apply_ads
 apply_voice
 apply_thinq
-services_rescan
 apply_lan
 apply_purge
 
