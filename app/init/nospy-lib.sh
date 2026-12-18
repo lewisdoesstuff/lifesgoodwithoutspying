@@ -685,6 +685,9 @@ STUB_STATE="/var/lib/webosbrew/lifesgoodwithoutspying.stubbed"
 # Write the stub body once.
 stub_write() {
     mkdir -p /var/lib/webosbrew 2>/dev/null || true
+    if [ -x "$STUB_FILE" ] && grep -qxF 'exit 0' "$STUB_FILE" 2>/dev/null; then
+        return 0
+    fi
     printf '#!/bin/sh\nexit 0\n' > "$STUB_FILE"
     chmod 755 "$STUB_FILE"
 }
@@ -848,6 +851,63 @@ stub_clear_key() {
     mv "$STUB_STATE.tmp" "$STUB_STATE"
 }
 
+# Reconcile stubs for one category against the executable list in $2:
+# unmount only paths no longer wanted, keep paths already showing our stub,
+# and mount anything missing. Leaves STUB_MOUNTED and STUB_SHARED set.
+stub_sync_key() {
+    s_key="$1"
+    s_execs="$2"
+    service_clear_key "$s_key"
+    STUB_MOUNTED=0
+    STUB_SHARED=0
+    s_kept="$STUB_STATE.kept.$$"
+    s_drop="$STUB_STATE.drop.$$"
+    : > "$s_kept"
+    : > "$s_drop"
+    if [ -f "$STUB_STATE" ] && [ -r "$MOUNTINFO" ]; then
+        awk -v k="$s_key" -v s="/${STUB_FILE##*/}" \
+            -v kept="$s_kept" -v drop="$s_drop" '
+            FILENAME == ARGV[1] { want[$0] = 1; next }
+            FILENAME == ARGV[2] { top[$5] = $4; next }
+            $1 == k {
+                p = $2
+                if (p in want) {
+                    t = top[p]
+                    n = length(s)
+                    if (t != "" && length(t) >= n && substr(t, length(t) - n + 1) == s) {
+                        if (!seen[p]++) print p > kept
+                        next
+                    }
+                }
+                if (!dropped[p]++) print p > drop
+            }
+        ' "$s_execs" "$MOUNTINFO" "$STUB_STATE"
+        while IFS= read -r s_path; do
+            [ -n "$s_path" ] || continue
+            unbind_ours "$s_path" "/${STUB_FILE##*/}"
+        done < "$s_drop"
+        awk -v k="$s_key" '$1 != k' "$STUB_STATE" > "$STUB_STATE.tmp" 2>/dev/null ||
+            : > "$STUB_STATE.tmp"
+        mv "$STUB_STATE.tmp" "$STUB_STATE"
+    else
+        stub_clear_key "$s_key"
+    fi
+    while IFS= read -r s_path; do
+        [ -n "$s_path" ] || continue
+        if [ -s "$s_kept" ] && grep -qxF "$s_path" "$s_kept" 2>/dev/null; then
+            echo "$s_key $s_path" >> "$STUB_STATE"
+            STUB_MOUNTED=$((STUB_MOUNTED + 1))
+            continue
+        fi
+        stub_mount "$s_key" "$s_path"
+        case $? in
+            0) STUB_MOUNTED=$((STUB_MOUNTED + 1)) ;;
+            2) STUB_SHARED=$((STUB_SHARED + 1)) ;;
+        esac
+    done < "$s_execs"
+    rm -f "$s_kept" "$s_drop"
+}
+
 # Unmount every stub and service override we own.
 stub_clear_all() {
     service_clear_all
@@ -878,15 +938,22 @@ SERVICES_CHANGED=
 # in file $1. Reads the files as they are now, so call it with no override of
 # ours mounted.
 jailed_service_files() {
+    [ -s "$1" ] || return 0
+    o_execs="$1"
+    set --
     for o_file in "$LUNA_SERVICE_DIR"/*.service; do
-        [ -f "$o_file" ] || continue
-        o_exec="$(sed -n 's/^Exec=//p' "$o_file" | head -n 1)"
-        case "$o_exec" in
-            jailer\ *|*/jailer\ *) ;;
-            *) continue ;;
-        esac
-        grep -qxF "${o_exec##* }" "$1" 2>/dev/null && printf '%s\n' "$o_file"
+        [ -f "$o_file" ] && set -- "$@" "$o_file"
     done
+    [ "$#" -gt 0 ] || return 0
+    awk '
+        FILENAME == ARGV[1] { want[$0] = 1; next }
+        !(FILENAME in done) && /^Exec=/ {
+            done[FILENAME] = 1
+            line = substr($0, 6)
+            if ((line ~ /^jailer / || line ~ /\/jailer /) && ($NF in want))
+                print FILENAME
+        }
+    ' "$o_execs" "$@"
     return 0
 }
 
@@ -1054,6 +1121,19 @@ answer_running() {
     return 1
 }
 
+# Include the script digest in the worker token. Old tokens and TVs without
+# sha256sum fall back to restarting the stand-in on apply.
+answer_digest() {
+    sha256sum 2>/dev/null < "$DIR/nospy-luna-stub.js"
+}
+
+answer_current() {
+    answer_running "$1" || return 1
+    read -r a_saved < "$ANSWER_PREFIX.$1" || return 1
+    a_digest="$(answer_digest)" || return 1
+    [ -n "$a_digest" ] && [ "${a_saved#*:}" = "$a_digest" ]
+}
+
 # Start answering for one service, once its real executable is stubbed.
 answer_start() {
     a_service="$1"
@@ -1068,7 +1148,7 @@ answer_start() {
         echo "[-] answering for $a_name needs node, which this TV lacks"
         return 0
     fi
-    a_token="$(date +%s)-$$"
+    a_token="$(date +%s)-$$:$(answer_digest || :)"
     echo "$a_token" > "$a_file"
     (
         trap - EXIT HUP INT TERM
