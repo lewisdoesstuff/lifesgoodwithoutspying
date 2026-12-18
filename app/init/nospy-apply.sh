@@ -432,6 +432,7 @@ apply_stub_category() {
     # Services the hub starts through the jailer get a fresh /usr without the
     # stub, so point their .service file at the stub instead.
     if command -v ls-control >/dev/null 2>&1; then
+        service_clear_key "$key" "$EXECS_TMP"
         jailed_service_files "$EXECS_TMP" > "$SERVICES_TMP"
         n=0
         while IFS= read -r path; do
@@ -441,6 +442,8 @@ apply_stub_category() {
             fi
         done < "$SERVICES_TMP"
         [ "$n" -eq 0 ] || echo "[+] $key: pointed $n jailed service(s) at the stub"
+    else
+        service_clear_key "$key"
     fi
 
     # A jailed restart gets a fresh /usr. The hub must see the overrides first.
