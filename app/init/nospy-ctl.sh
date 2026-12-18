@@ -40,17 +40,42 @@ blocklist_count() {
     rm -f "$TMP"
 }
 
+DNS_FILTER_STATE="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.state"
 DNS_STATUS_CACHE=""
 DNS_STATUS_LOADED=0
+DNS_F_ENABLED=""
+DNS_F_LOADED_GENERATION=""
+DNS_F_LOADED_RULES=""
+DNS_F_CONNMAN_NAMESERVERS=""
+DNS_F_HANDOFF_IPV6_MODE=""
+DNS_F_CONNMAN_IPV6=""
 
 # Ask the helper once (about 0.6s on a TV). Call this in the main shell before
 # reading fields: they run inside $(...), where a filled cache is thrown away.
+# When no handoff state file exists, nospy-dns-filter.sh status only reports
+# enabled=no (plus helper=), so skip spawning it.
 dns_filter_load() {
     [ "$DNS_STATUS_LOADED" -eq 0 ] || return 0
-    if [ -x "$DIR/nospy-dns-filter.sh" ]; then
-        DNS_STATUS_CACHE="$("$DIR/nospy-dns-filter.sh" status 2>/dev/null)"
-    fi
     DNS_STATUS_LOADED=1
+    [ -x "$DIR/nospy-dns-filter.sh" ] || return 0
+    if [ ! -f "$DNS_FILTER_STATE" ]; then
+        DNS_STATUS_CACHE="enabled=no"
+        DNS_F_ENABLED="no"
+        return 0
+    fi
+    "$DIR/nospy-dns-filter.sh" status > "$TMP.dns" 2>/dev/null
+    DNS_STATUS_CACHE="$(cat "$TMP.dns" 2>/dev/null)"
+    while IFS='=' read -r d_key d_val; do
+        case "$d_key" in
+            enabled) [ -n "$DNS_F_ENABLED" ] || DNS_F_ENABLED="$d_val" ;;
+            loaded_generation) [ -n "$DNS_F_LOADED_GENERATION" ] || DNS_F_LOADED_GENERATION="$d_val" ;;
+            loaded_rules) [ -n "$DNS_F_LOADED_RULES" ] || DNS_F_LOADED_RULES="$d_val" ;;
+            connman_nameservers) [ -n "$DNS_F_CONNMAN_NAMESERVERS" ] || DNS_F_CONNMAN_NAMESERVERS="$d_val" ;;
+            handoff_ipv6_mode) [ -n "$DNS_F_HANDOFF_IPV6_MODE" ] || DNS_F_HANDOFF_IPV6_MODE="$d_val" ;;
+            connman_ipv6) [ -n "$DNS_F_CONNMAN_IPV6" ] || DNS_F_CONNMAN_IPV6="$d_val" ;;
+        esac
+    done < "$TMP.dns"
+    rm -f "$TMP.dns"
 }
 
 dns_filter_status() {
@@ -59,11 +84,21 @@ dns_filter_status() {
 }
 
 dns_filter_runtime() {
-    dns_filter_status | sed -n 's/^enabled=//p' | head -n 1
+    dns_filter_load
+    printf '%s\n' "$DNS_F_ENABLED"
 }
 
 dns_filter_field() {
-    dns_filter_status | sed -n "s/^$1=//p" | head -n 1
+    dns_filter_load
+    case "$1" in
+        enabled) printf '%s\n' "$DNS_F_ENABLED" ;;
+        loaded_generation) printf '%s\n' "$DNS_F_LOADED_GENERATION" ;;
+        loaded_rules) printf '%s\n' "$DNS_F_LOADED_RULES" ;;
+        connman_nameservers) printf '%s\n' "$DNS_F_CONNMAN_NAMESERVERS" ;;
+        handoff_ipv6_mode) printf '%s\n' "$DNS_F_HANDOFF_IPV6_MODE" ;;
+        connman_ipv6) printf '%s\n' "$DNS_F_CONNMAN_IPV6" ;;
+        *) dns_filter_status | sed -n "s/^$1=//p" | head -n 1 ;;
+    esac
 }
 
 # One selftest line per service group, from proc_states output on stdin,
@@ -265,12 +300,16 @@ case "$1" in
         ;;
     status)
         exception_load
+        conf_effective "$CONF" > "$TMP.conf"
+        if [ -f "$CONF_APPLIED" ]; then
+            conf_effective "$CONF_APPLIED" > "$TMP.applied"
+        fi
         if [ -L "$LINK" ]; then
             echo "autostart=on"
             # Settings saved since the last apply.
             if [ ! -f "$CONF_APPLIED" ]; then
                 echo "changes=pending"
-            elif [ "$(conf_effective "$CONF")" = "$(conf_effective "$CONF_APPLIED")" ]; then
+            elif cmp -s "$TMP.conf" "$TMP.applied"; then
                 echo "changes=none"
             else
                 echo "changes=pending"
@@ -285,23 +324,22 @@ case "$1" in
         echo "blocklist=$(blocklist_count)"
         dns_filter_load
         echo "dns_filter_supported=$(dns_filter_nat)"
-        echo "dns_filter=$(dns_filter_runtime)"
-        echo "dns_filter_generation=$(dns_filter_field loaded_generation)"
-        echo "dns_filter_rules=$(dns_filter_field loaded_rules)"
-        echo "connman_nameservers=$(dns_filter_field connman_nameservers)"
-        echo "dns_filter_ipv6_mode=$(dns_filter_field handoff_ipv6_mode)"
-        echo "connman_ipv6=$(dns_filter_field connman_ipv6)"
+        echo "dns_filter=$DNS_F_ENABLED"
+        echo "dns_filter_generation=$DNS_F_LOADED_GENERATION"
+        echo "dns_filter_rules=$DNS_F_LOADED_RULES"
+        echo "connman_nameservers=$DNS_F_CONNMAN_NAMESERVERS"
+        echo "dns_filter_ipv6_mode=$DNS_F_HANDOFF_IPV6_MODE"
+        echo "connman_ipv6=$DNS_F_CONNMAN_IPV6"
         echo "stubs=$(stub_count)"
         echo "service_overrides=$(service_count)"
         # The saved settings: bare for older frontends, and as saved.<key> so
         # the UI can tell settings apart from other on/off lines.
-        conf_effective "$CONF" > "$TMP.conf"
         cat "$TMP.conf"
         sed 's/^/saved./' "$TMP.conf"
         # The settings the last apply used, so the UI can mark each unapplied
         # change. There is no file until the first apply.
         if [ -f "$CONF_APPLIED" ]; then
-            conf_effective "$CONF_APPLIED" | sed 's/^/applied./'
+            sed 's/^/applied./' "$TMP.applied"
         fi
         # Also prints voice= and ads=, which older frontends read.
         proc_states "$TMP.proc"
