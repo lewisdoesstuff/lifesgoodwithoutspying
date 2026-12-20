@@ -178,7 +178,7 @@ load_state() {
     # The settings path is derived from SERVICE; do not trust arbitrary paths
     # from the state file.
     [ -n "$SERVICE" ] || return 1
-    SETTINGS="/var/lib/connman/$SERVICE/settings"
+    SETTINGS="${NOSPY_DNS_CONNMAN_SETTINGS_DIR:-/var/lib/connman}/$SERVICE/settings"
     LISTEN_ADDRESS="$(read_state_value LISTEN_ADDRESS || true)"
     UPSTREAM="$(read_state_value UPSTREAM || true)"
     INTERFACE="$(read_state_value INTERFACE || true)"
@@ -427,7 +427,7 @@ discover_service_snapshot() {
             return 1
             ;;
     esac
-    SETTINGS="/var/lib/connman/$SERVICE/settings"
+    SETTINGS="${NOSPY_DNS_CONNMAN_SETTINGS_DIR:-/var/lib/connman}/$SERVICE/settings"
     [ -f "$SETTINGS" ] || {
         snapshot_fail "ConnMan settings not found: $SETTINGS" 0
         return 1
@@ -474,8 +474,10 @@ discover_service_snapshot() {
     done <<EOF
 $nameservers
 EOF
+    # At boot ConnMan can report an active service before DHCP fills in its
+    # IPv4 nameserver; wait for the same window as a missing service.
     if [ "$ipv4_count" -eq 0 ]; then
-        snapshot_fail "active ConnMan service has no IPv4 nameserver" 0
+        snapshot_fail "active ConnMan service has no IPv4 nameserver" 1
         return 1
     fi
     if [ "$ipv4_count" -gt 1 ]; then
