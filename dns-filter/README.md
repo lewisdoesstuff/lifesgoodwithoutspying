@@ -118,12 +118,15 @@ the app's `dns.filter` setting controls it. It uses host-level iptables NAT
 rules to redirect port 53:
 
 - keeps ConnMan listening on `127.0.0.1:53` unchanged;
-- optionally disables the service's IPv6 configuration when the app's separate
-  `dns.disable_ipv6` switch is on. In that mode, it also bind-mounts a
-  read-only `resolv.conf` listing only `127.0.0.1`. Otherwise, ConnMan's proxy
-  on `::1` keeps forwarding to the IPv6 upstream that it received before IPv6
-  was turned off, those queries go unanswered, and the system resolver waits
-  out its 5-second timeout on `::1` before every lookup;
+- optionally disables IPv6 when the app's separate `dns.disable_ipv6` switch is
+  on. It sets both ConnMan's `IPv6.method=off` and webOS's persistent
+  `network.ipv6Enable=false` preference, because `webos-connman-adapter`
+  re-applies ConnMan IPv6 from `ipv6Enable` after network changes or resume.
+  In that mode, it also bind-mounts a read-only `resolv.conf` listing only
+  `127.0.0.1`. Otherwise, ConnMan's proxy on `::1` keeps forwarding to the IPv6
+  upstream that it received before IPv6 was turned off, those queries go
+  unanswered, and the system resolver waits out its 5-second timeout on `::1`
+  before every lookup;
 - runs the filter on `127.0.0.1:5354`;
 - uses NAT to redirect outbound UDP and TCP port-53 queries to that helper, so
   that ConnMan's resolver traffic and all other local DNS queries go through
@@ -138,10 +141,11 @@ rules to redirect port 53:
   the upstream address directly will bypass the filter. In the other mode,
   ConnMan's proxy forwards app queries to the upstream, so nothing is exempted
   there;
-- restores ConnMan's IPv6 setting and `resolv.conf` and removes the NAT rules
-  when you disable the filter. If ConnMan does not report the original value
-  back, the handoff keeps its state and helper for a later retry instead of
-  reporting that the rollback succeeded.
+- restores ConnMan's IPv6 setting, webOS's `ipv6Enable` preference, and
+  `resolv.conf`, and removes the NAT rules when you disable the filter. If the
+  IPv6 settings do not report their original values back, the handoff keeps its
+  state and helper for a later retry instead of reporting that the rollback
+  succeeded.
 
 The script obtains the active ConnMan service, its interface/address, and its
 active resolvers from one D-Bus snapshot at runtime. It rejects multiple
@@ -162,7 +166,9 @@ sudo scripts/tv-handoff.sh disable
 The app's `dns.filter` setting is off by default. The separate
 `dns.disable_ipv6` setting is also off by default and only takes effect while
 `dns.filter` is on. When enabled, the apply hook starts or reloads this
-handoff; disabling protection or the DNS filter rolls it back. The normal app
+handoff; if an apply finds that webOS reset IPv6 since the handoff started, it
+reconfigures instead of reloading in place. Disabling protection or the DNS
+filter rolls it back. The normal app
 build includes the bundle, but does not alter ConnMan until the DNS filter is
 explicitly enabled. If IPv6 is preserved, ConnMan may retain an IPv6 DHCP
 nameserver and IPv6 DNS can bypass the IPv4 helper.

@@ -58,6 +58,7 @@ UPSTREAM=""
 INTERFACE=""
 ORIGINAL_NAMESERVERS=""
 ORIGINAL_IPV6=""
+ORIGINAL_IPV6_ENABLE=""
 LEGACY_FIREWALL_STARTED=0
 NAT_STARTED=0
 
@@ -184,6 +185,7 @@ load_state() {
     INTERFACE="$(read_state_value INTERFACE || true)"
     ORIGINAL_NAMESERVERS="$(read_state_value ORIGINAL_NAMESERVERS || true)"
     ORIGINAL_IPV6="$(read_state_value ORIGINAL_IPV6 || true)"
+    ORIGINAL_IPV6_ENABLE="$(read_state_value ORIGINAL_IPV6_ENABLE || true)"
     # States written by 0.4.6 and earlier used the implicit strict mode.
     # Treat those as IPv6-off so an upgrade can still roll them back safely.
     IPV6_MODE="$(read_state_value IPV6_MODE || echo off)"
@@ -205,6 +207,7 @@ save_state() {
         echo "INTERFACE=$INTERFACE"
         echo "ORIGINAL_NAMESERVERS=$ORIGINAL_NAMESERVERS"
         echo "ORIGINAL_IPV6=$ORIGINAL_IPV6"
+        echo "ORIGINAL_IPV6_ENABLE=$ORIGINAL_IPV6_ENABLE"
         echo "IPV6_MODE=$IPV6_MODE"
         echo "FIREWALL_STARTED=$LEGACY_FIREWALL_STARTED"
         echo "NAT_STARTED=$NAT_STARTED"
@@ -520,6 +523,45 @@ connman_config() {
     result=$?
     rm -f "$command_file"
     return "$result"
+}
+
+# Make one luna call and print its reply. Some builds print only on a tty;
+# retry under script(1), matching the app's luna_call helper.
+luna_call() {
+    command -v luna-send >/dev/null 2>&1 || return 1
+    reply="$(bounded luna-send -n 1 -f "$1" "$2" </dev/null 2>/dev/null)"
+    if [ -z "$reply" ] && command -v script >/dev/null 2>&1; then
+        reply="$(bounded script -q -c "luna-send -n 1 -f $1 '$2'" \
+            /dev/null </dev/null 2>/dev/null)"
+    fi
+    [ -n "$reply" ] || return 1
+    printf '%s\n' "$reply"
+}
+
+# webOS keeps IPv6 enabled as a settingsservice preference and its ConnMan
+# adapter re-applies IPv6.method=auto on network changes unless ipv6Enable is
+# false. Read and write that preference alongside ConnMan.
+settings_ipv6_get() {
+    reply="$(luna_call luna://com.webos.settingsservice/getSystemSettings \
+        '{"category":"network","keys":["ipv6Enable"]}')" || return 1
+    value="$(printf '%s\n' "$reply" | tr -d '\n' |
+        sed -n 's/.*"ipv6Enable"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+    if [ -z "$value" ]; then
+        value="$(printf '%s\n' "$reply" | tr -d '\n' |
+            sed -n 's/.*"ipv6Enable"[[:space:]]*:[[:space:]]*true.*/true/p;
+                s/.*"ipv6Enable"[[:space:]]*:[[:space:]]*false.*/false/p' | head -n 1)"
+    fi
+    case "$value" in
+        true|false) printf '%s\n' "$value"; return 0 ;;
+    esac
+    return 1
+}
+
+settings_ipv6_set() {
+    reply="$(luna_call luna://com.webos.settingsservice/setSystemSettings \
+        "{\"category\":\"network\",\"settings\":{\"ipv6Enable\":\"$1\"}}")" || return 1
+    printf '%s\n' "$reply" | tr -d '\n' |
+        grep -q '"returnValue"[[:space:]]*:[[:space:]]*true'
 }
 
 helper_pid() {
@@ -854,6 +896,11 @@ capture_original_connman() {
     [ -n "$ORIGINAL_IPV6" ] || ORIGINAL_IPV6=auto
 }
 
+capture_original_settings_ipv6() {
+    ORIGINAL_IPV6_ENABLE="$(settings_ipv6_get)" || return 1
+    return 0
+}
+
 connman_setting_value() {
     setting_key="$1"
     grep "^${setting_key}=" "$SETTINGS" 2>/dev/null |
@@ -863,12 +910,31 @@ connman_setting_value() {
 configure_connman_ipv6_on() {
     case "$IPV6_MODE" in
         off)
+            # webos-connman-adapter subscribes to settingsservice ipv6Enable
+            # and writes IPv6.method=auto back into ConnMan on network changes
+            # or resume. Turn the webOS preference off before ConnMan so it
+            # cannot re-enable IPv6 behind the handoff. Skip the write and its
+            # persistence check when the preference is already off so a
+            # settingsservice outage cannot fail an otherwise valid handoff.
+            settings_written=0
+            if [ "$ORIGINAL_IPV6_ENABLE" != false ]; then
+                settings_ipv6_set false || {
+                    echo "dns-filter: settingsservice IPv6 setting could not be set" >&2
+                    exit 75
+                }
+                settings_written=1
+            fi
             connman_config --ipv6 off ||
                 die "could not set ConnMan IPv6 mode"
             # At boot ConnMan can take several seconds to write the setting.
             persist_attempt=0
             while [ "$persist_attempt" -lt 10 ]; do
-                grep -q "^IPv6.method=off" "$SETTINGS" && break
+                if grep -q "^IPv6.method=off" "$SETTINGS"; then
+                    if [ "$settings_written" -eq 0 ] ||
+                       [ "$(settings_ipv6_get 2>/dev/null || true)" = false ]; then
+                        break
+                    fi
+                fi
                 persist_attempt=$((persist_attempt + 1))
                 sleep 1
             done
@@ -878,6 +944,12 @@ configure_connman_ipv6_on() {
                 echo "dns-filter: ConnMan IPv6 setting was not persisted" >&2
                 exit 75
             fi
+            if [ "$settings_written" -eq 1 ] &&
+               [ "$(settings_ipv6_get 2>/dev/null || true)" != false ]; then
+                echo "dns-filter: settingsservice IPv6 setting was not persisted" >&2
+                exit 75
+            fi
+            log "settingsservice ipv6Enable=false"
             log "ConnMan IPv6 mode=off"
             ;;
         preserve)
@@ -893,6 +965,9 @@ verify_connman_restore() {
     if [ "$IPV6_MODE" = "off" ]; then
         actual_ipv6="$(connman_setting_value IPv6.method)"
         [ "$actual_ipv6" = "$ORIGINAL_IPV6" ] || return 1
+        if [ -n "$ORIGINAL_IPV6_ENABLE" ]; then
+            [ "$(settings_ipv6_get 2>/dev/null || true)" = "$ORIGINAL_IPV6_ENABLE" ] || return 1
+        fi
     fi
     return 0
 }
@@ -901,12 +976,19 @@ configure_connman_off() {
     restore_ok=1
     [ -n "$ORIGINAL_IPV6" ] || ORIGINAL_IPV6=auto
     if [ "$IPV6_MODE" = "off" ]; then
+        if [ -n "$ORIGINAL_IPV6_ENABLE" ]; then
+            # If the preference never changed, leave it alone instead of
+            # failing a rollback on a redundant settingsservice write.
+            if [ "$(settings_ipv6_get 2>/dev/null || true)" != "$ORIGINAL_IPV6_ENABLE" ]; then
+                settings_ipv6_set "$ORIGINAL_IPV6_ENABLE" || restore_ok=0
+            fi
+        fi
         connman_config --ipv6 "$ORIGINAL_IPV6" || restore_ok=0
     else
         log "ConnMan IPv6 configuration was preserved"
     fi
     if [ "$restore_ok" -ne 1 ]; then
-        log "ConnMan IPv6 rollback was incomplete; retaining handoff state"
+        log "IPv6 rollback was incomplete; retaining handoff state"
         return 1
     fi
     verify_attempt=0
@@ -916,10 +998,13 @@ configure_connman_off() {
         sleep 1
     done
     if ! verify_connman_restore; then
-        log "ConnMan IPv6 setting did not reach its original value; retaining handoff state"
+        log "IPv6 settings did not reach their original values; retaining handoff state"
         return 1
     fi
     log "ConnMan IPv6 configuration restored"
+    if [ -n "$ORIGINAL_IPV6_ENABLE" ]; then
+        log "settingsservice IPv6 configuration restored"
+    fi
 }
 
 enable_failed() {
@@ -947,6 +1032,9 @@ enable_handoff() {
     esac
     [ -f "$STATE_FILE" ] && die "handoff is already enabled; run disable first"
     require_command connmanctl
+    if [ "$IPV6_MODE" = off ]; then
+        require_command luna-send
+    fi
     # ConnMan discovery reads service properties over busctl, or dbus-send on
     # webOS 4.x; fail now instead of retrying discovery for 30 seconds.
     use_busctl || command -v dbus-send >/dev/null 2>&1 ||
@@ -965,6 +1053,12 @@ enable_handoff() {
         die "could not obtain one coherent active ConnMan snapshot: $SNAPSHOT_ERROR"
     fi
     capture_original_connman
+    if [ "$IPV6_MODE" = off ]; then
+        if ! capture_original_settings_ipv6; then
+            echo "dns-filter: could not read settingsservice IPv6 setting" >&2
+            exit 75
+        fi
+    fi
     save_state
     helper_start
     configure_connman_ipv6_on
@@ -993,7 +1087,7 @@ disable_handoff() {
         return 1
     fi
     if ! configure_connman_off; then
-        log "handoff remains enabled because ConnMan rollback was incomplete"
+        log "handoff remains enabled because IPv6 rollback was incomplete"
         return 1
     fi
     legacy_firewall_cleanup
@@ -1002,6 +1096,18 @@ disable_handoff() {
     helper_stop || { log "DNS helper stop incomplete; state retained"; return 1; }
     clear_state
     log "handoff disabled"
+}
+
+# True when the live IPv6 settings still match the running handoff. Apply uses
+# this to detect ConnMan drift after webOS resumed or reconnected.
+ipv6_consistent() {
+    load_state || return 1
+    if [ "$IPV6_MODE" = off ]; then
+        [ -n "$ORIGINAL_IPV6_ENABLE" ] || return 1
+        [ "$(connman_setting_value IPv6.method)" = off ] || return 1
+        [ "$(settings_ipv6_get 2>/dev/null || true)" = false ] || return 1
+    fi
+    return 0
 }
 
 status_handoff() {
@@ -1048,7 +1154,8 @@ case "${1:-status}" in
     enable) enable_handoff ;;
     disable) disable_handoff ;;
     reload) require_root; helper_reload ;;
+    consistent) ipv6_consistent ;;
     status) status_handoff ;;
     plan) plan_handoff ;;
-    *) die "usage: $0 enable|disable|reload|status|plan" ;;
+    *) die "usage: $0 enable|disable|reload|consistent|status|plan" ;;
 esac

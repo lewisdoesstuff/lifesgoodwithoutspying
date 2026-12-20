@@ -74,8 +74,10 @@ Open the app from the home screen, choose the options you want, and select
   network.
 - **Local DNS filter (off by default):** Routes ConnMan's IPv4 DNS through a
   local helper using the same blocklist, with a companion toggle to disable
-  IPv6. This requires iptables NAT in the TV's kernel; on TVs without it (such
-  as the LG B5 on webOS 25), the DNS toggles are hidden automatically. See
+  IPv6. The companion also turns off webOS's `network.ipv6Enable` preference so
+  the ConnMan adapter cannot re-enable IPv6 after resume or reconnect. This
+  requires iptables NAT in the TV's kernel; on TVs without it (such as the LG B5
+  on webOS 25), the DNS toggles are hidden automatically. See
   [`dns-filter/README.md`](dns-filter/README.md) for details and limits.
 - **Other optional toggles (all off by default):**
   - **ThinQ / companion** — also stops assistant and IoT daemons.
@@ -113,7 +115,8 @@ rm -rf /var/lib/webosbrew/lifesgoodwithoutspying*
 <summary>Already uninstalled without disabling?</summary>
 
 A reboot undoes most of the changes, but two things remain: the broken boot
-hook symlink and ConnMan's IPv6 setting (if **Turn off IPv6** was enabled).
+hook symlink and IPv6 being off (webOS's `network.ipv6Enable` preference and
+ConnMan's IPv6 setting, if **Turn off IPv6** was enabled).
 
 - **If you turned off IPv6:** reinstall the app, select **Disable protection**,
   and uninstall it again. Do this before deleting the files in
