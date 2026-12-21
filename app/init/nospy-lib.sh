@@ -242,7 +242,7 @@ domain_allow_set() {
         echo "invalid hostname: $ds_host" >&2
         return 2
     fi
-    if ! domain_in_lists "$ds_host"; then
+    if [ "$ds_state" = allow ] && ! domain_in_lists "$ds_host"; then
         echo "unknown hostname: $ds_host" >&2
         return 2
     fi

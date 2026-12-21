@@ -93,6 +93,27 @@ class DomainAllowTest(unittest.TestCase):
         self.assertEqual(self.allow.read_text(encoding="utf-8"), "")
         self.assertEqual(stat.S_IMODE(self.allow.stat().st_mode), 0o600)
 
+    def test_inherit_clears_hostname_removed_from_lists(self):
+        self.allow.write_text("ads.example\nremoved.example\n", encoding="utf-8")
+        out = self.sh("domain_allow_set removed.example inherit")
+        self.assertEqual(out.returncode, 0, out)
+        self.assertTrue(out.stderr == "", out.stderr)
+        self.assertEqual(self.allow.read_text(encoding="utf-8"), "ads.example\n")
+        self.assertEqual(stat.S_IMODE(self.allow.stat().st_mode), 0o600)
+
+        # Clearing a name that is already absent is an idempotent no-op.
+        out = self.sh("domain_allow_set missing.example inherit")
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(self.allow.read_text(encoding="utf-8"), "ads.example\n")
+
+        # allow still requires a bundled hostname; syntax is checked for inherit.
+        for script in ("domain_allow_set missing.example allow",
+                       "domain_allow_set 'bad name' inherit"):
+            with self.subTest(script=script):
+                out = self.sh(script)
+                self.assertEqual(out.returncode, 2, out)
+                self.assertEqual(self.allow.read_text(encoding="utf-8"), "ads.example\n")
+
     def test_allow_set_rejects_bad_input_and_malformed_existing_state(self):
         self.allow.write_text("ads.example\n", encoding="utf-8")
         before = self.allow.read_bytes()
@@ -258,15 +279,16 @@ class DomainAllowTest(unittest.TestCase):
         match = re.search(r"^blocklist_count\(\) \{\n.*?^\}", source, re.M | re.S)
         self.assertIsNotNone(match, "blocklist_count function not found")
         tmp = self.root / "count.tmp"
+        (self.root / "conf").write_text("domains.smartad=on\n", encoding="utf-8")
         harness = (
             '. "$LIB"\n'
-            'BLOCKDIR=%s\n'
+            'DIR=%s\n'
             'DOMAIN_ALLOW=%s\n'
             'DOMAIN_ALLOW_APPLIED=%s\n'
             'CONF=%s\n'
             'TMP=%s\n'
-            'is_on() { [ "$1" = domains.smartad ]; }\n'
-            % (q(self.blockdir), q(self.allow), q(self.applied),
+            'conf_effective() { cat "$1"; }\n'
+            % (q(self.root), q(self.allow), q(self.applied),
                q(self.root / "conf"), q(tmp))
         ) + match.group(0) + "\nblocklist_count\n"
         self.allow.write_text("shared.example\n", encoding="utf-8")
