@@ -26,9 +26,12 @@ DIR="$(dirname "$SELF")"
 
 APPLY="$DIR/nospy-apply.sh"
 REMOVE="$DIR/nospy-remove.sh"
+BLOCKDIR="$DIR/blocklist.d"
 
 # Count each enabled domain once, as a host can sit in more than one category.
 blocklist_count() {
+    allow_file=""
+    domain_allow_validate_file "$DOMAIN_ALLOW" && allow_file="$DOMAIN_ALLOW"
     conf_effective "$CONF" > "$TMP"
     set --
     while IFS='=' read -r key value; do
@@ -37,7 +40,9 @@ blocklist_count() {
         [ -f "$DIR/blocklist.d/$file" ] && set -- "$@" "$DIR/blocklist.d/$file"
     done < "$TMP"
     # With no enabled files, read an empty file instead of waiting on stdin.
-    awk '!/^[[:space:]]*(#|$)/ && !seen[$0]++ { n++ } END { print n + 0 }' /dev/null "$@"
+    awk '!/^[[:space:]]*(#|$)/ && !seen[$0]++ { print }' /dev/null "$@" |
+        domain_allow_filter "$allow_file" |
+        awk 'END { print NR + 0 }'
     rm -f "$TMP"
 }
 
@@ -299,6 +304,23 @@ case "$1" in
     get)
         conf_get "$2"
         ;;
+    domains-list)
+        if [ "$#" -ne 2 ]; then
+            echo "usage: $0 domains-list <category>" >&2
+            exit 2
+        fi
+        domain_allow_list "$2"
+        ;;
+    domain-allow)
+        if [ "$#" -ne 3 ]; then
+            echo "usage: $0 domain-allow <hostname> allow|inherit" >&2
+            exit 2
+        fi
+        domain_allow_set "$2" "$3"
+        rc=$?
+        [ "$rc" -eq 0 ] || exit "$rc"
+        echo "domain_allow=$(domain_allow_state)"
+        ;;
     status)
         exception_load
         conf_effective "$CONF" > "$TMP.conf"
@@ -323,6 +345,7 @@ case "$1" in
         echo "hosts=$hosts"
         [ "$hosts" = waiting ] && echo "hosts_wait=$(hosts_wait_seconds)"
         echo "blocklist=$(blocklist_count)"
+        echo "domain_allow=$(domain_allow_state)"
         dns_filter_load
         echo "dns_filter_supported=$(dns_filter_nat)"
         echo "dns_filter=$DNS_F_ENABLED"
@@ -491,7 +514,7 @@ case "$1" in
         fi
         ;;
     *)
-        echo "usage: $0 enable|disable|apply|purge|status|selftest|log|job|joblog|set <key> on|off|get <key>" >&2
+        echo "usage: $0 enable|disable|apply|purge|status|selftest|log|job|joblog|set <key> on|off|get <key>|domains-list <category>|domain-allow <hostname> allow|inherit" >&2
         exit 2
         ;;
 esac

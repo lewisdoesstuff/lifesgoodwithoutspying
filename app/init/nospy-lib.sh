@@ -3,6 +3,8 @@
 
 CONF="/var/lib/webosbrew/lifesgoodwithoutspying.conf"
 CONF_APPLIED="/var/lib/webosbrew/lifesgoodwithoutspying.conf-applied"
+DOMAIN_ALLOW="/var/lib/webosbrew/lifesgoodwithoutspying.domain-allow"
+DOMAIN_ALLOW_APPLIED="/var/lib/webosbrew/lifesgoodwithoutspying.domain-allow-applied"
 HOSTS_GEN="/var/lib/webosbrew/lifesgoodwithoutspying.hosts"
 HOSTS_TARGET="/etc/hosts"
 HOSTS_PENDING="/var/lib/webosbrew/lifesgoodwithoutspying.hosts-pending"
@@ -148,6 +150,234 @@ cat_file_for_key() {
         domains.updates)    echo "90-updates.txt" ;;
         *)                  echo "" ;;
     esac
+}
+
+# Per-hostname allow exceptions: sparse exact-name preferences in a sidecar
+# next to CONF. Absence or an empty file means no exceptions. Apply snapshots
+# the saved file so hosts, DNS and delayed SDP workers use one fixed policy.
+domain_name_valid() {
+    dn_name="${1:-}"
+    [ -n "$dn_name" ] && [ "${#dn_name}" -le 253 ] || return 1
+    case "$dn_name" in
+        *[!a-z0-9.-]*|.*|*.|*..*) return 1 ;;
+    esac
+    dn_rest="$dn_name"
+    while [ -n "$dn_rest" ]; do
+        case "$dn_rest" in
+            *.*) dn_label="${dn_rest%%.*}"; dn_rest="${dn_rest#*.}" ;;
+            *) dn_label="$dn_rest"; dn_rest="" ;;
+        esac
+        [ -n "$dn_label" ] && [ "${#dn_label}" -le 63 ] || return 1
+        case "$dn_label" in
+            -*|*-) return 1 ;;
+            *[!a-z0-9-]*) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+domain_in_lists() {
+    [ -n "${1:-}" ] && [ -d "${BLOCKDIR:-}" ] || return 1
+    grep -qxF -e "$1" "$BLOCKDIR"/*.txt 2>/dev/null
+}
+
+domain_allow_validate_file() {
+    dv_file="${1:-}"
+    [ -n "$dv_file" ] || return 1
+    [ -e "$dv_file" ] || [ -L "$dv_file" ] || return 0
+    [ -f "$dv_file" ] && [ -r "$dv_file" ] || return 1
+    while IFS= read -r dv_line || [ -n "$dv_line" ]; do
+        domain_name_valid "$dv_line" || return 1
+    done < "$dv_file"
+    return 0
+}
+
+domain_allow_filter() {
+    df_file="${1:-}"
+    if [ -n "$df_file" ] && [ -f "$df_file" ]; then
+        awk -v allow="$df_file" '
+            BEGIN {
+                while ((getline line < allow) > 0)
+                    if (line != "") drop[line] = 1
+            }
+            !($0 in drop) { print }
+        '
+    else
+        cat
+    fi
+}
+
+domain_allow_snapshot() {
+    domain_allow_validate_file "$DOMAIN_ALLOW" || return 1
+    das_dir="$(dirname "$DOMAIN_ALLOW_APPLIED")"
+    mkdir -p "$das_dir" 2>/dev/null || return 1
+    das_tmp="$DOMAIN_ALLOW_APPLIED.tmp.$$"
+    if [ -f "$DOMAIN_ALLOW" ]; then
+        LC_ALL=C sort -u "$DOMAIN_ALLOW" > "$das_tmp" || {
+            rm -f "$das_tmp"
+            return 1
+        }
+    else
+        : > "$das_tmp" || return 1
+    fi
+    if ! chmod 600 "$das_tmp" || ! mv "$das_tmp" "$DOMAIN_ALLOW_APPLIED"; then
+        rm -f "$das_tmp"
+        return 1
+    fi
+    return 0
+}
+
+domain_allow_set() {
+    if [ "$#" -ne 2 ]; then
+        echo "usage: domain_allow_set <hostname> allow|inherit" >&2
+        return 2
+    fi
+    ds_host="$1"
+    ds_state="$2"
+    case "$ds_state" in
+        allow|inherit) ;;
+        *) echo "value must be allow or inherit" >&2; return 2 ;;
+    esac
+    if ! domain_name_valid "$ds_host"; then
+        echo "invalid hostname: $ds_host" >&2
+        return 2
+    fi
+    if [ "$ds_state" = allow ] && ! domain_in_lists "$ds_host"; then
+        echo "unknown hostname: $ds_host" >&2
+        return 2
+    fi
+    if ! domain_allow_validate_file "$DOMAIN_ALLOW"; then
+        echo "hostname exception settings are unavailable" >&2
+        return 1
+    fi
+    das_dir="$(dirname "$DOMAIN_ALLOW")"
+    mkdir -p "$das_dir" 2>/dev/null || {
+        echo "could not write hostname exceptions" >&2
+        return 1
+    }
+    das_tmp="$DOMAIN_ALLOW.tmp.$$"
+    {
+        if [ -f "$DOMAIN_ALLOW" ]; then
+            if [ "$ds_state" = inherit ]; then
+                awk -v host="$ds_host" '$0 != host' "$DOMAIN_ALLOW"
+            else
+                cat "$DOMAIN_ALLOW"
+            fi
+        fi
+        if [ "$ds_state" = allow ]; then printf '%s\n' "$ds_host"; fi
+    } | LC_ALL=C sort -u > "$das_tmp" 2>/dev/null || {
+        rm -f "$das_tmp"
+        echo "could not write hostname exceptions" >&2
+        return 1
+    }
+    if ! chmod 600 "$das_tmp" || ! mv "$das_tmp" "$DOMAIN_ALLOW"; then
+        rm -f "$das_tmp"
+        echo "could not write hostname exceptions" >&2
+        return 1
+    fi
+    return 0
+}
+
+domain_allow_list() {
+    dl_category="${1:-}"
+    if [ "$#" -ne 1 ] || [ -z "$dl_category" ]; then
+        echo "unknown category: $dl_category" >&2
+        return 2
+    fi
+    dl_file="$(cat_file_for_key "$dl_category")"
+    if [ -z "$dl_file" ]; then
+        echo "unknown category: $dl_category" >&2
+        return 2
+    fi
+    if [ ! -f "$BLOCKDIR/$dl_file" ]; then
+        echo "category list missing: $dl_file" >&2
+        return 1
+    fi
+    if ! domain_allow_validate_file "$DOMAIN_ALLOW" ||
+        ! domain_allow_validate_file "$DOMAIN_ALLOW_APPLIED"; then
+        echo "hostname exception settings are unavailable" >&2
+        return 1
+    fi
+    dl_sel="/tmp/lifesgoodwithoutspying.domain-list.$$"
+    if ! grep -v '^[[:space:]]*#' "$BLOCKDIR/$dl_file" |
+        grep -v '^[[:space:]]*$' | LC_ALL=C sort -u > "$dl_sel"; then
+        rm -f "$dl_sel"
+        echo "category list unreadable: $dl_file" >&2
+        return 1
+    fi
+    if [ ! -s "$dl_sel" ]; then
+        rm -f "$dl_sel"
+        return 0
+    fi
+    dl_allow="$DOMAIN_ALLOW"
+    [ -f "$dl_allow" ] || dl_allow=""
+    dl_applied="$DOMAIN_ALLOW_APPLIED"
+    [ -f "$dl_applied" ] || dl_applied=""
+    {
+        for dl_key in $(domain_keys); do
+            dl_other="$(cat_file_for_key "$dl_key")"
+            [ -n "$dl_other" ] && [ -f "$BLOCKDIR/$dl_other" ] || continue
+            if [ "$dl_other" = "$dl_file" ]; then
+                awk -v key="$dl_key" '{ print $0 "\t" key }' "$dl_sel"
+            else
+                awk -v key="$dl_key" '
+                    NR == FNR { selected[$0] = 1; next }
+                    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                    ($0 in selected) { print $0 "\t" key }
+                ' "$dl_sel" "$BLOCKDIR/$dl_other"
+            fi
+        done
+    } | awk -v sel="$dl_sel" -v allow="$dl_allow" -v applied="$dl_applied" -v category="$dl_category" '
+        BEGIN {
+            if (allow != "") while ((getline line < allow) > 0)
+                if (line != "") saved[line] = 1
+            if (applied != "") while ((getline line < applied) > 0)
+                if (line != "") applied_set[line] = 1
+            while ((getline host < sel) > 0)
+                if (host != "") selected[host] = 1
+            if (allow != "") close(allow)
+            if (applied != "") close(applied)
+            close(sel)
+        }
+        {
+            i = index($0, "\t")
+            if (i <= 0) next
+            host = substr($0, 1, i - 1)
+            key = substr($0, i + 1)
+            if (members[host] == "") members[host] = key
+            else if (index("," members[host] ",", "," key ",") == 0)
+                members[host] = members[host] "," key
+        }
+        END {
+            for (host in selected) {
+                s = (host in saved) ? "allow" : "inherit"
+                a = (host in applied_set) ? "allow" : "inherit"
+                printf "%s\t%s\t%s\t%s\n", host, s, a, members[host]
+            }
+        }
+    ' | LC_ALL=C sort
+    dl_rc=$?
+    rm -f "$dl_sel"
+    return "$dl_rc"
+}
+
+domain_allow_state() {
+    if ! domain_allow_validate_file "$DOMAIN_ALLOW" ||
+        ! domain_allow_validate_file "$DOMAIN_ALLOW_APPLIED"; then
+        echo unavailable
+        return 0
+    fi
+    das_saved=""
+    das_applied=""
+    [ -f "$DOMAIN_ALLOW" ] &&
+        das_saved="$(LC_ALL=C sort -u "$DOMAIN_ALLOW" 2>/dev/null)"
+    [ -f "$DOMAIN_ALLOW_APPLIED" ] &&
+        das_applied="$(LC_ALL=C sort -u "$DOMAIN_ALLOW_APPLIED" 2>/dev/null)"
+    if [ "$das_saved" = "$das_applied" ]; then
+        echo none
+    else
+        echo pending
+    fi
 }
 
 # Header in the generated file; identifies our content, not mount ownership.
