@@ -1,7 +1,8 @@
 # LG Home "wise" service: app-session uploads. Toggle: domains.wiselg
 #
 # Off by default: the same host also serves Home recommendations, previews,
-# sports and channel-map metadata, so blocking it can break those features.
+# sports and channel-map metadata (and the LG Content Store on webOS 26), so
+# blocking it can break those features.
 aic.tv.wiselg.com
 eic.tv.wiselg.com
 kic.tv.wiselg.com

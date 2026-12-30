@@ -82,7 +82,8 @@ Open the app from the home screen, choose the options you want, and select
   - **QuickSet** — blocks `www.ueiwsp.com`; leave off if you set up replacement
     remotes.
   - **Home app sessions** (`wiselg`) — blocks session uploads, but also affects
-    Home recommendations, previews, and channel metadata.
+    Home recommendations, previews, and channel metadata, and breaks the LG
+    Content Store on webOS 26.
   - **LG Content Store** (`lgrecommends`) — blocks the store interface and
     recommendation hosts.
   - **Firmware/app updates** — also breaks app installs and updates. You do not
