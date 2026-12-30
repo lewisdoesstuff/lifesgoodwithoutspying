@@ -857,7 +857,6 @@ stub_clear_key() {
 stub_sync_key() {
     s_key="$1"
     s_execs="$2"
-    service_clear_key "$s_key"
     STUB_MOUNTED=0
     STUB_SHARED=0
     s_kept="$STUB_STATE.kept.$$"
@@ -935,8 +934,8 @@ SERVICE_STATE="/var/lib/webosbrew/lifesgoodwithoutspying.overridden"
 SERVICES_CHANGED=
 
 # The .service files whose Exec runs, through the jailer, an executable listed
-# in file $1. Reads the files as they are now, so call it with no override of
-# ours mounted.
+# in file $1. An existing override hides the original Exec, so this scan
+# finds only the services that still need an override.
 jailed_service_files() {
     [ -s "$1" ] || return 0
     o_execs="$1"
@@ -972,32 +971,38 @@ service_override() {
     o_key="$1"
     o_path="$2"
     o_copy="$SERVICE_OVERRIDE_DIR/${o_path##*/}"
+    # Save the original target before the bind hides it.
+    o_exec="$(awk '/^Exec=/ { print $NF; exit }' "$o_path")"
     mkdir -p "$SERVICE_OVERRIDE_DIR" 2>/dev/null || return 1
     if ! mount_is_shown "$o_path" "$(service_override_suffix "$o_path")"; then
         service_override_body "$o_path" > "$o_copy" || return 1
         mount --bind "$o_copy" "$o_path" 2>/dev/null || return 1
     fi
-    echo "$o_key $o_path" >> "$SERVICE_STATE"
+    echo "$o_key $o_path $o_exec" >> "$SERVICE_STATE"
     SERVICES_CHANGED=1
     return 0
 }
 
-# Unmount the service overrides one category made.
+# With an executable list, keep our mounts for targets still in the category.
+# Old two-column records have no target, so rebuild those once.
 service_clear_key() {
     o_key="$1"
+    o_execs="${2:-}"
     [ -f "$SERVICE_STATE" ] || return 0
-    awk -v k="$o_key" '$1 == k { print $2 }' "$SERVICE_STATE" > "$SERVICE_STATE.paths"
-    while IFS= read -r o_path; do
-        [ -n "$o_path" ] || continue
+    awk -v k="$o_key" '$1 != k' "$SERVICE_STATE" > "$SERVICE_STATE.tmp" || return 1
+    while read -r o_category o_path o_exec; do
+        [ "$o_category" = "$o_key" ] && [ -n "$o_path" ] || continue
         o_suffix="$(service_override_suffix "$o_path")"
+        if [ -n "$o_execs" ] && [ -n "$o_exec" ] &&
+            grep -Fqx "$o_exec" "$o_execs" && mount_is_shown "$o_path" "$o_suffix"; then
+            echo "$o_key $o_path $o_exec" >> "$SERVICE_STATE.tmp"
+            continue
+        fi
         if mount_is_ours "$o_path" "$o_suffix"; then
             unbind_ours "$o_path" "$o_suffix"
             SERVICES_CHANGED=1
         fi
-    done < "$SERVICE_STATE.paths"
-    rm -f "$SERVICE_STATE.paths"
-    awk -v k="$o_key" '$1 != k' "$SERVICE_STATE" > "$SERVICE_STATE.tmp" 2>/dev/null ||
-        : > "$SERVICE_STATE.tmp"
+    done < "$SERVICE_STATE"
     mv "$SERVICE_STATE.tmp" "$SERVICE_STATE"
 }
 
