@@ -168,6 +168,8 @@ DNS_BLOCKLIST="$T/dns"
 DNS_FILTER_INIT="$T/dns-filter"
 DNS_FILTER_STATE="$T/dns-state"
 DNS_FILTER_PID="$T/dns-pid"
+DOMAIN_ALLOW="$T/allow"
+DOMAIN_ALLOW_APPLIED="$T/allow-applied"
 
 umount() {
     printf 'umount%s\\n' "${2:+ $1}" >> "$T/calls"
@@ -198,8 +200,8 @@ class HostsMountTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         names = ("apply_hosts", "collect_domains", "mount_generated_hosts", "write_dns_artifact",
-                 "append_sdp_domains", "append_sdp_dns_artifact", "hosts_generation_active",
-                 "schedule_sdp_block")
+                 "write_empty_generated_hosts", "append_sdp_domains", "append_sdp_dns_artifact",
+                 "sdp_domain_count", "hosts_generation_active", "schedule_sdp_block")
         source = APPLY.read_text(encoding="utf-8")
         cls.apply_functions = "\n".join(
             re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.M | re.S).group()
@@ -236,6 +238,13 @@ class HostsMountTest(unittest.TestCase):
         self.target.unlink()
         self.target.hardlink_to(self.gen)
 
+    def set_allow(self, saved=None, applied=None):
+        for path, text in ((self.root / "allow", saved), (self.root / "allow-applied", applied)):
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(text, encoding="utf-8")
+
     def shell(self, script, *, last_owned=0, detach=""):
         return sh(HOSTS_HARNESS + self.apply_functions + "\n" + script,
                   T=str(self.root), LAST_OWNED=str(last_owned), DETACH=detach)
@@ -267,6 +276,86 @@ class HostsMountTest(unittest.TestCase):
                 self.assertEqual(self.calls(), ["mount", "umount"])
                 self.assertIn(self.base.read_text(), self.gen.read_text())
                 self.assertIn(":: ads.example", self.gen.read_text())
+
+    def test_allow_exception_filters_hosts_and_dns_and_preserves_base(self):
+        (self.root / "blocklist.d" / "10-smartad.txt").write_text(
+            "ads.example\nneighbor.example\n", encoding="utf-8")
+        self.set_allow(applied="ads.example\n")
+        self.table(self.row(40, 22, BASE_ROOT))
+        out = self.shell("apply_hosts", last_owned=0)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(self.calls(), ["mount"])
+        gen = self.gen.read_text(encoding="utf-8")
+        self.assertIn(":: neighbor.example\n", gen)
+        self.assertNotIn("ads.example", gen)
+        self.assertIn(self.base.read_text(encoding="utf-8").rstrip(), gen)
+        dns = self.dns.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dns[0].split(" rules ")[-1], "1")
+        self.assertEqual(dns[1:], ["neighbor.example"])
+
+    def test_allow_duplicate_hostname_removed_from_both_categories(self):
+        lists = self.root / "blocklist.d"
+        (lists / "10-smartad.txt").write_text("ads.example\nshared.example\n", encoding="utf-8")
+        (lists / "50-thinq.txt").write_text("thinq.example\nshared.example\n", encoding="utf-8")
+        (self.root / "conf").write_text("domains.sdp=off\ndomains.thinq=on\n", encoding="utf-8")
+        self.set_allow(applied="shared.example\n")
+        self.table()
+        out = self.shell("apply_hosts", last_owned=0)
+        self.assertEqual(out.returncode, 0, out)
+        gen = self.gen.read_text(encoding="utf-8")
+        self.assertIn(":: ads.example\n", gen)
+        self.assertIn(":: thinq.example\n", gen)
+        self.assertNotIn("shared.example", gen)
+        dns = self.dns.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dns[0].split(" rules ")[-1], "2")
+        self.assertEqual(dns[1:], ["ads.example", "thinq.example"])
+
+    def test_all_hostnames_allowed_writes_intentional_empty_artifacts(self):
+        (self.root / "blocklist.d" / "10-smartad.txt").write_text("ads.example\n", encoding="utf-8")
+        (self.root / "blocklist.d" / "45-sdp.txt").write_text(
+            "clock.nextlgsdp.com\nsdp-b.example\n", encoding="utf-8")
+        (self.root / "conf").write_text("domains.sdp=on\n", encoding="utf-8")
+        self.set_allow(applied="ads.example\nclock.nextlgsdp.com\nsdp-b.example\n")
+        self.table()
+        out = self.shell("apply_hosts", last_owned=0)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.pending.exists())
+        gen = self.gen.read_text(encoding="utf-8")
+        self.assertIn("generation empty-", gen)
+        self.assertNotIn("ads.example", gen)
+        self.assertNotIn("sdp-b.example", gen)
+        dns = self.dns.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dns[0].split(" rules ")[-1], "0")
+        self.assertEqual(dns[1:], [])
+
+    def test_delayed_sdp_uses_its_captured_allow_snapshot(self):
+        (self.root / "blocklist.d" / "45-sdp.txt").write_text(
+            "clock.nextlgsdp.com\nsdp-b.example\n", encoding="utf-8")
+        os.mkfifo(self.root / "grace")
+        self.same_file()
+        self.table(self.row(41, 22, OWNED_ROOT))
+        self.gen.write_text(GENERATION + "0.0.0.0 ads.example\n")
+        (self.root / "conf").write_text("domains.sdp=on\n", encoding="utf-8")
+        self.set_allow(applied="sdp-b.example\n")
+        script = """
+sleep() { read -r released < "$T/grace"; }
+CLOCK_SYNC_DELAY=1
+schedule_sdp_block 123-456 "$T/allow-applied"
+printf 'clock.nextlgsdp.com\\n' > "$T/allow-applied"
+echo go > "$T/grace"
+wait "$pending_pid"
+"""
+        out = self.shell(script)
+        self.assertEqual(out.returncode, 0, out)
+        self.assertFalse(self.pending.exists())
+        gen = self.target.read_text(encoding="utf-8")
+        self.assertIn(":: clock.nextlgsdp.com\n", gen)
+        self.assertNotIn("sdp-b.example", gen)
+        dns = self.dns.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dns[0].split(" rules ")[-1], "2")
+        self.assertEqual(dns[1:], ["ads.example", "clock.nextlgsdp.com"])
+        self.assertFalse(Path("/tmp/lifesgoodwithoutspying.allow.123-456").exists())
 
     def test_reapply_preserves_base_and_appended_lines_once(self):
         base = self.row(40, 22, BASE_ROOT)
@@ -396,7 +485,7 @@ apply_hosts
         script = """
 sleep() { read -r released < "$T/grace"; }
 CLOCK_SYNC_DELAY=1
-schedule_sdp_block 123-456
+schedule_sdp_block 123-456 "$T/allow-applied"
 echo go > "$T/grace"
 wait "$pending_pid"
 """

@@ -15,6 +15,12 @@ log_trim "$LOG"
 
 exec >>"$LOG" 2>&1
 echo "==== apply $(date) ===="
+# Fail before changing any live state if saved hostname exceptions cannot be
+# read safely, so a corrupt sidecar never silently re-blocks allowed names.
+if ! domain_allow_snapshot; then
+    echo "[-] hostname exceptions unavailable; refusing to apply"
+    exit 1
+fi
 # Record the settings this run applies. Saving a toggle does not apply it, so
 # status compares this copy with the saved settings to report pending changes.
 cat "$CONF" > "$CONF_APPLIED" 2>/dev/null || : > "$CONF_APPLIED"
@@ -44,6 +50,7 @@ trap 'exit 143' INT TERM
 # protections can take effect immediately.
 collect_domains() {
     mode="$1"
+    allow_file="${2:-}"
     domain_keys > "$KEYS_TMP"
     while IFS= read -r key; do
         if [ "$key" = domains.sdp ] && [ "$mode" = initial ]; then
@@ -58,7 +65,7 @@ collect_domains() {
         [ -n "$file" ] || continue
         [ -f "$BLOCKDIR/$file" ] || continue
         grep -v '^[[:space:]]*#' "$BLOCKDIR/$file" | grep -v '^[[:space:]]*$'
-    done < "$KEYS_TMP" | awk '!seen[$0]++'
+    done < "$KEYS_TMP" | awk '!seen[$0]++' | domain_allow_filter "$allow_file"
 }
 
 mount_generated_hosts() {
@@ -100,8 +107,18 @@ write_dns_artifact() {
     mv "$artifact_tmp" "$DNS_BLOCKLIST"
 }
 
+sdp_domain_count() {
+    sdp_allow="${1:-}"
+    sdp_file="$(cat_file_for_key domains.sdp)"
+    sdp_path="$BLOCKDIR/$sdp_file"
+    [ -n "$sdp_file" ] && [ -f "$sdp_path" ] || { echo 0; return 0; }
+    grep -v '^[[:space:]]*#' "$sdp_path" | grep -v '^[[:space:]]*$' |
+        domain_allow_filter "$sdp_allow" | awk 'END { print NR + 0 }'
+}
+
 append_sdp_dns_artifact() {
     base_generation="$1"
+    allow_file="${2:-}"
     file="$(cat_file_for_key domains.sdp)"
     path="$BLOCKDIR/$file"
     [ -f "$path" ] || return 1
@@ -110,7 +127,8 @@ append_sdp_dns_artifact() {
 
     combined="$DNS_BLOCKLIST.sdp.$$"
     sed '1d' "$DNS_BLOCKLIST" > "$combined" || return 1
-    grep -v '^[[:space:]]*#' "$path" | grep -v '^[[:space:]]*$' >> "$combined" || return 1
+    grep -v '^[[:space:]]*#' "$path" | grep -v '^[[:space:]]*$' |
+        domain_allow_filter "$allow_file" >> "$combined" || return 1
     write_dns_artifact "$combined" "${base_generation}-sdp"
     result=$?
     rm -f "$combined"
@@ -118,19 +136,27 @@ append_sdp_dns_artifact() {
 }
 
 append_sdp_domains() {
+    allow_file="${1:-}"
     file="$(cat_file_for_key domains.sdp)"
     path="$BLOCKDIR/$file"
     [ -f "$path" ] || return 1
     grep -q 'nextlgsdp\.com' "$path" 2>/dev/null || return 1
-    count="$(grep -v '^[[:space:]]*#' "$path" | grep -vc '^[[:space:]]*$')"
+    count="$(grep -v '^[[:space:]]*#' "$path" | grep -v '^[[:space:]]*$' |
+        domain_allow_filter "$allow_file" | awk 'END { print NR + 0 }')"
+    if [ "$count" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
     {
         echo ""
         echo "$NOSPY_MARKER SDP clock-sync grace period complete"
-        grep -v '^[[:space:]]*#' "$path" | while IFS= read -r domain; do
-            [ -n "$domain" ] || continue
-            echo "0.0.0.0 $domain"
-            echo ":: $domain"
-        done
+        grep -v '^[[:space:]]*#' "$path" | grep -v '^[[:space:]]*$' |
+            domain_allow_filter "$allow_file" |
+            while IFS= read -r domain; do
+                [ -n "$domain" ] || continue
+                echo "0.0.0.0 $domain"
+                echo ":: $domain"
+            done
     } >> "$HOSTS_GEN"
     echo "$count"
 }
@@ -146,8 +172,24 @@ hosts_generation_active() {
 # re-applied or protection is disabled during the grace period.
 schedule_sdp_block() {
     token="$1"
+    allow_source="${2:-}"
+    worker_allow="/tmp/lifesgoodwithoutspying.allow.$token"
+    if [ -n "$allow_source" ] && [ -f "$allow_source" ]; then
+        if ! cp "$allow_source" "$worker_allow" || ! chmod 600 "$worker_allow"; then
+            rm -f "$worker_allow"
+            echo "[-] failed to snapshot hostname exceptions for the SDP update"
+            return 1
+        fi
+    else
+        if ! : > "$worker_allow" || ! chmod 600 "$worker_allow"; then
+            rm -f "$worker_allow"
+            echo "[-] failed to snapshot hostname exceptions for the SDP update"
+            return 1
+        fi
+    fi
     (
         trap - EXIT HUP INT TERM
+        trap 'rm -f "$worker_allow"' EXIT
         trap '' HUP
         sleep 1
         waited=1
@@ -165,10 +207,10 @@ schedule_sdp_block() {
             pending_hosts_clear "$token"
             exit 0
         fi
-        if [ "$(append_sdp_domains)" -gt 0 ] 2>/dev/null; then
+        if [ "$(append_sdp_domains "$worker_allow")" -gt 0 ] 2>/dev/null; then
             echo "[+] SDP domains blocked after ${CLOCK_SYNC_DELAY}s clock-sync grace period"
             refresh_jail_hosts
-            if append_sdp_dns_artifact "$token"; then
+            if append_sdp_dns_artifact "$token" "$worker_allow"; then
                 # A filter still waiting for the network loads this list when
                 # it starts, so only a running one needs a reload.
                 if is_on dns.filter && [ -x "$DNS_FILTER_INIT" ] && [ -f "$DNS_FILTER_STATE" ]; then
@@ -226,11 +268,12 @@ apply_hosts() {
     foreign="$(grep -c . "$FOREIGN_TMP" 2>/dev/null)"
     [ -n "$foreign" ] || foreign=0
 
-    collect_domains initial > "$DOMAINS_TMP"
+    collect_domains initial "$DOMAIN_ALLOW_APPLIED" > "$DOMAINS_TMP"
     count="$(grep -c . "$DOMAINS_TMP" 2>/dev/null)"
     [ -n "$count" ] || count=0
     sdp_pending=0
-    is_on domains.sdp && ! is_on clock.ntp && sdp_pending=1
+    is_on domains.sdp && ! is_on clock.ntp &&
+        [ "$(sdp_domain_count "$DOMAIN_ALLOW_APPLIED")" -gt 0 ] && sdp_pending=1
     generation="$(date +%s)-$$"
 
     if [ "$count" -eq 0 ] && [ "$sdp_pending" -eq 0 ]; then
@@ -268,7 +311,7 @@ apply_hosts() {
         return 1
     fi
     if [ "$sdp_pending" -eq 1 ]; then
-        schedule_sdp_block "$generation"
+        schedule_sdp_block "$generation" "$DOMAIN_ALLOW_APPLIED"
     fi
     rm -f "$DOMAINS_TMP" "$KEYS_TMP" "$FOREIGN_TMP"
 }

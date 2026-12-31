@@ -2,12 +2,14 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "app/init/nospy-lib.sh"
 
 
 class StartupTest(unittest.TestCase):
@@ -25,10 +27,11 @@ class StartupTest(unittest.TestCase):
             (files / "domains.two").write_bytes(b"b\nc\n")
             script = """
 set -eu
-DIR=. TMP=./keys CONF=./config
+. %s
+DIR=. TMP=./keys CONF=./config DOMAIN_ALLOW=./domain-allow
 conf_effective() { cat "$1"; }
 cat_file_for_key() { echo "$1"; }
-""" + count + """
+""" % shlex.quote(str(LIB)) + count + """
 for mode in off on; do
     printf '%s\\n' domains.one=$mode domains.two=$mode domains.missing=on other=on > "$CONF"
     blocklist_count
