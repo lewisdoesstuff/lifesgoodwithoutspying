@@ -256,6 +256,21 @@ class DomainAllowTest(unittest.TestCase):
                 self.assertEqual(out.stdout, "")
                 self.assertTrue(out.stderr.strip())
 
+    def test_list_succeeds_for_readable_empty_category(self):
+        (self.blockdir / "10-smartad.txt").write_text("", encoding="utf-8")
+        out = self.sh("domain_allow_list domains.smartad")
+        self.assertEqual(out.returncode, 0, out)
+        self.assertEqual(out.stdout, "")
+        self.assertEqual(out.stderr, "")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read files with no permission bits")
+    def test_list_rejects_unreadable_category(self):
+        (self.blockdir / "10-smartad.txt").chmod(0o000)
+        out = self.sh("domain_allow_list domains.smartad")
+        self.assertEqual(out.returncode, 1, out)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("category list unreadable: 10-smartad.txt", out.stderr)
+
     def test_ctl_dispatches_domain_commands_and_rejects_bad_input(self):
         out = subprocess.run(
             [SHELL, str(CTL), "domains-list", "domains.unknown"],

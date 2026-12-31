@@ -293,6 +293,10 @@ domain_allow_list() {
         echo "category list missing: $dl_file" >&2
         return 1
     fi
+    if [ ! -r "$BLOCKDIR/$dl_file" ]; then
+        echo "category list unreadable: $dl_file" >&2
+        return 1
+    fi
     if ! domain_allow_validate_file "$DOMAIN_ALLOW" ||
         ! domain_allow_validate_file "$DOMAIN_ALLOW_APPLIED"; then
         echo "hostname exception settings are unavailable" >&2
@@ -327,7 +331,7 @@ domain_allow_list() {
                 ' "$dl_sel" "$BLOCKDIR/$dl_other"
             fi
         done
-    } | awk -v sel="$dl_sel" -v allow="$dl_allow" -v applied="$dl_applied" -v category="$dl_category" '
+    } | awk -v sel="$dl_sel" -v allow="$dl_allow" -v applied="$dl_applied" '
         BEGIN {
             if (allow != "") while ((getline line < allow) > 0)
                 if (line != "") saved[line] = 1
